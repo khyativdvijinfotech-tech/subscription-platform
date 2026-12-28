@@ -59,6 +59,13 @@ const refreshAccessToken = () => {
   return refreshPromise
 }
 
+const authEndpoints = new Set([
+  '/auth/login',
+  '/auth/register',
+  '/auth/logout',
+  '/auth/refresh-token',
+])
+
 apiClient.interceptors.response.use(
   (response) => response,
   async (error) => {
@@ -67,7 +74,7 @@ apiClient.interceptors.response.use(
     if (
       !config ||
       config._retry ||
-      config.url === '/auth/refresh-token' ||
+      authEndpoints.has(config.url) ||
       error.response?.status !== 401
     ) {
       return Promise.reject(error)

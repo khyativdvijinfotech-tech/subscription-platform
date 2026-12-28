@@ -31,23 +31,26 @@ const createRefreshToken = (user) =>
     },
   )
 
+const getRefreshTokenCookieOptions = () => {
+  const isProduction = process.env.NODE_ENV === 'production'
+
+  return {
+    httpOnly: true,
+    secure: isProduction,
+    sameSite: isProduction ? 'none' : 'lax',
+    path: '/api/auth',
+  }
+}
+
 const setRefreshTokenCookie = (res, refreshToken) => {
   res.cookie('refreshToken', refreshToken, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
-    sameSite: 'strict',
+    ...getRefreshTokenCookieOptions(),
     maxAge: 7 * 24 * 60 * 60 * 1000,
-    path: '/api/auth',
   })
 }
 
 const clearRefreshTokenCookie = (res) => {
-  res.clearCookie('refreshToken', {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
-    sameSite: 'strict',
-    path: '/api/auth',
-  })
+  res.clearCookie('refreshToken', getRefreshTokenCookieOptions())
 }
 
 const getRefreshTokenFromCookie = (req) => {
