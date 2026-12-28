@@ -1,7 +1,16 @@
 import axios from 'axios'
 
+const configuredApiBaseUrl =
+  import.meta.env.VITE_API_BASE_URL ||
+  (import.meta.env.DEV
+    ? 'http://localhost:5000/api'
+    : 'https://subscription-platform-uo86.onrender.com/api')
+const apiBaseUrl = configuredApiBaseUrl
+  .replace(/\/+$/, '')
+  .replace(/(?:\/api)+$/i, '')
+
 const apiClient = axios.create({
-  baseURL: import.meta.env.VITE_API_BASE_URL,
+  baseURL: `${apiBaseUrl}/api`,
   withCredentials: true,
 })
 
