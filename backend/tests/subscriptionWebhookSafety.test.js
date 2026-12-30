@@ -59,6 +59,27 @@ const createSignedWebhookReq = (event) => {
   }
 }
 
+const createInvoiceWebhookReq = ({
+  id,
+  type,
+  invoiceId,
+  created,
+}) =>
+  createSignedWebhookReq({
+    id,
+    type,
+    created,
+    data: {
+      object: {
+        id: invoiceId,
+        customer: CUSTOMER_ID,
+        subscription: SUB_ID,
+        amount_paid: 500,
+        currency: 'usd',
+      },
+    },
+  })
+
 const matchesFilter = (doc, filter) => {
   if (!filter || typeof filter !== 'object') {
     return true
@@ -209,6 +230,7 @@ const setupHarness = (initialUser = {}) => {
   const origFindById = User.findById
   const origUpdateOne = User.updateOne
   const origNotifUpdateOne = Notification.updateOne
+  const origNotifExists = Notification.exists
   const origCustomersRetrieve = stripe.customers.retrieve
   const origSubsRetrieve = stripe.subscriptions.retrieve
   const origSubsUpdate = stripe.subscriptions.update
@@ -237,6 +259,15 @@ const setupHarness = (initialUser = {}) => {
     return { matchedCount: existing ? 1 : 0, modifiedCount: 0 }
   }
 
+  Notification.exists = async (filter) =>
+    notifications.some(
+      (notification) =>
+        notification.type === filter.type &&
+        notification.invoiceId === filter.invoiceId,
+    )
+      ? { _id: 'notification-exists' }
+      : null
+
   stripe.customers.retrieve = async (id) => ({
     id,
     deleted: false,
@@ -247,6 +278,7 @@ const setupHarness = (initialUser = {}) => {
     User.findById = origFindById
     User.updateOne = origUpdateOne
     Notification.updateOne = origNotifUpdateOne
+    Notification.exists = origNotifExists
     stripe.customers.retrieve = origCustomersRetrieve
     stripe.subscriptions.retrieve = origSubsRetrieve
     stripe.subscriptions.update = origSubsUpdate
@@ -254,6 +286,274 @@ const setupHarness = (initialUser = {}) => {
 
   return { userDoc, notifications, restore }
 }
+
+test('Payment recovery activates the user and creates a recovery notification', async () => {
+  const { userDoc, notifications, restore } = setupHarness({
+    subscriptionStatus: 'past_due',
+    plan: 'free',
+    storageLimit: PLAN_CONFIG.free.storageLimitBytes,
+  })
+  let latestStatus = 'past_due'
+  let retrieveCount = 0
+
+  try {
+    stripe.subscriptions.retrieve = async (subscriptionId) => {
+      retrieveCount += 1
+      assert.equal(subscriptionId, SUB_ID)
+      return {
+        id: SUB_ID,
+        customer: CUSTOMER_ID,
+        status: latestStatus,
+        items: {
+          data: [
+            {
+              id: 'si_monthly',
+              price: { id: process.env.STRIPE_MONTHLY_PRICE_ID },
+            },
+          ],
+        },
+      }
+    }
+
+    const failedReq = createInvoiceWebhookReq({
+      id: 'evt_recovery_failure',
+      type: 'invoice.payment_failed',
+      invoiceId: 'in_recovery_success',
+      created: 1700000100,
+    })
+    const failedRes = createMockRes()
+    await handleSubscriptionWebhook(failedReq, failedRes)
+    assert.equal(failedRes.statusCode, 200)
+
+    latestStatus = 'active'
+    const paidReq = createInvoiceWebhookReq({
+      id: 'evt_recovery_paid',
+      type: 'invoice.paid',
+      invoiceId: 'in_recovery_success',
+      created: 1700000200,
+    })
+    const paidRes = createMockRes()
+    await handleSubscriptionWebhook(paidReq, paidRes)
+
+    assert.equal(paidRes.statusCode, 200)
+    assert.equal(retrieveCount, 2)
+    assert.equal(userDoc.subscriptionStatus, 'active')
+    assert.equal(
+      notifications.filter((notification) =>
+        ['payment_succeeded', 'payment_recovered'].includes(
+          notification.type,
+        ),
+      ).length,
+      2,
+    )
+    assert.ok(
+      notifications.some(
+        (notification) =>
+          notification.type === 'payment_recovered' &&
+          notification.invoiceId === 'in_recovery_success',
+      ),
+    )
+  } finally {
+    restore()
+  }
+})
+
+test('Payment recovery restores Premium plan and storage from the active Stripe price', async () => {
+  const { userDoc, restore } = setupHarness({
+    subscriptionStatus: 'past_due',
+    plan: 'free',
+    storageLimit: PLAN_CONFIG.free.storageLimitBytes,
+  })
+  let latestStatus = 'past_due'
+
+  try {
+    stripe.subscriptions.retrieve = async () => ({
+      id: SUB_ID,
+      customer: CUSTOMER_ID,
+      status: latestStatus,
+      items: {
+        data: [
+          {
+            id: 'si_premium',
+            price: { id: process.env.STRIPE_PREMIUM_PRICE_ID },
+          },
+        ],
+      },
+    })
+
+    const failedRes = createMockRes()
+    await handleSubscriptionWebhook(
+      createInvoiceWebhookReq({
+        id: 'evt_premium_recovery_failure',
+        type: 'invoice.payment_failed',
+        invoiceId: 'in_premium_recovery',
+        created: 1700000250,
+      }),
+      failedRes,
+    )
+    assert.equal(failedRes.statusCode, 200)
+
+    latestStatus = 'active'
+    const paidRes = createMockRes()
+    await handleSubscriptionWebhook(
+      createInvoiceWebhookReq({
+        id: 'evt_premium_recovery_paid',
+        type: 'invoice.paid',
+        invoiceId: 'in_premium_recovery',
+        created: 1700000260,
+      }),
+      paidRes,
+    )
+
+    assert.equal(paidRes.statusCode, 200)
+    assert.equal(userDoc.subscriptionStatus, 'active')
+    assert.equal(userDoc.plan, 'premium')
+    assert.equal(
+      userDoc.storageLimit,
+      PLAN_CONFIG.premium.storageLimitBytes,
+    )
+  } finally {
+    restore()
+  }
+})
+
+test('Duplicate invoice.paid events create only one recovery notification', async () => {
+  const { notifications, restore } = setupHarness({
+    subscriptionStatus: 'past_due',
+    plan: 'free',
+    storageLimit: PLAN_CONFIG.free.storageLimitBytes,
+  })
+  let latestStatus = 'past_due'
+
+  try {
+    stripe.subscriptions.retrieve = async () => ({
+      id: SUB_ID,
+      customer: CUSTOMER_ID,
+      status: latestStatus,
+      items: {
+        data: [
+          {
+            id: 'si_monthly',
+            price: { id: process.env.STRIPE_MONTHLY_PRICE_ID },
+          },
+        ],
+      },
+    })
+
+    const failedRes = createMockRes()
+    await handleSubscriptionWebhook(
+      createInvoiceWebhookReq({
+        id: 'evt_duplicate_recovery_failure',
+        type: 'invoice.payment_failed',
+        invoiceId: 'in_recovery_duplicate',
+        created: 1700000300,
+      }),
+      failedRes,
+    )
+    assert.equal(failedRes.statusCode, 200)
+
+    latestStatus = 'active'
+    for (const [id, created] of [
+      ['evt_duplicate_recovery_paid_a', 1700000310],
+      ['evt_duplicate_recovery_paid_b', 1700000320],
+    ]) {
+      const res = createMockRes()
+      await handleSubscriptionWebhook(
+        createInvoiceWebhookReq({
+          id,
+          type: 'invoice.paid',
+          invoiceId: 'in_recovery_duplicate',
+          created,
+        }),
+        res,
+      )
+      assert.equal(res.statusCode, 200)
+    }
+
+    assert.equal(
+      notifications.filter(
+        (notification) =>
+          notification.type === 'payment_succeeded',
+      ).length,
+      1,
+    )
+    assert.equal(
+      notifications.filter(
+        (notification) =>
+          notification.type === 'payment_recovered',
+      ).length,
+      1,
+    )
+  } finally {
+    restore()
+  }
+})
+
+test('A paid invoice does not recover payment when Stripe subscription is not active', async () => {
+  const { userDoc, notifications, restore } = setupHarness({
+    subscriptionStatus: 'past_due',
+    plan: 'free',
+    storageLimit: PLAN_CONFIG.free.storageLimitBytes,
+  })
+
+  try {
+    stripe.subscriptions.retrieve = async () => ({
+      id: SUB_ID,
+      customer: CUSTOMER_ID,
+      status: 'past_due',
+      items: {
+        data: [
+          {
+            id: 'si_monthly',
+            price: { id: process.env.STRIPE_MONTHLY_PRICE_ID },
+          },
+        ],
+      },
+    })
+
+    const failedRes = createMockRes()
+    await handleSubscriptionWebhook(
+      createInvoiceWebhookReq({
+        id: 'evt_inactive_recovery_failure',
+        type: 'invoice.payment_failed',
+        invoiceId: 'in_recovery_inactive',
+        created: 1700000400,
+      }),
+      failedRes,
+    )
+    assert.equal(failedRes.statusCode, 200)
+
+    const paidRes = createMockRes()
+    await handleSubscriptionWebhook(
+      createInvoiceWebhookReq({
+        id: 'evt_inactive_recovery_paid',
+        type: 'invoice.paid',
+        invoiceId: 'in_recovery_inactive',
+        created: 1700000410,
+      }),
+      paidRes,
+    )
+
+    assert.equal(paidRes.statusCode, 200)
+    assert.equal(userDoc.subscriptionStatus, 'past_due')
+    assert.equal(
+      notifications.some(
+        (notification) =>
+          notification.type === 'payment_recovered',
+      ),
+      false,
+    )
+    assert.equal(
+      notifications.some(
+        (notification) =>
+          notification.type === 'payment_succeeded',
+      ),
+      false,
+    )
+  } finally {
+    restore()
+  }
+})
 
 test('1. Pending upgrades do not grant Premium early on subscription.updated or pending_update_applied', async () => {
   const { userDoc, restore } = setupHarness()
@@ -492,6 +792,100 @@ test('3 & 4. Failed upgrade payment and pending_update_expired preserve Monthly 
     assert.equal(resExpired.statusCode, 200)
     assert.equal(userDoc.subscriptionStatus, 'active')
     assert.equal(userDoc.storageLimit, PLAN_CONFIG.monthly.storageLimitBytes)
+  } finally {
+    restore()
+  }
+})
+
+test('3c. Failed invoice notifies once and does not reactivate a past_due subscription', async () => {
+  const { userDoc, notifications, restore } = setupHarness({
+    plan: 'free',
+    storageLimit: PLAN_CONFIG.free.storageLimitBytes,
+    subscriptionStatus: 'past_due',
+  })
+
+  try {
+    stripe.subscriptions.retrieve = async () => ({
+      id: SUB_ID,
+      customer: CUSTOMER_ID,
+      status: 'active',
+      items: {
+        data: [
+          {
+            id: 'si_monthly',
+            price: { id: process.env.STRIPE_MONTHLY_PRICE_ID },
+          },
+        ],
+      },
+    })
+
+    for (const [eventId, created] of [
+      ['evt_invoice_failed_first', 1700000450],
+      ['evt_invoice_failed_retry', 1700000460],
+    ]) {
+      const req = createSignedWebhookReq({
+        id: eventId,
+        type: 'invoice.payment_failed',
+        created,
+        data: {
+          object: {
+            id: 'in_failed_once',
+            customer: CUSTOMER_ID,
+            subscription: SUB_ID,
+          },
+        },
+      })
+      const res = createMockRes()
+      await handleSubscriptionWebhook(req, res)
+      assert.equal(res.statusCode, 200)
+    }
+
+    assert.equal(userDoc.subscriptionStatus, 'past_due')
+    assert.equal(notifications.length, 1)
+    assert.equal(notifications[0].type, 'payment_failed')
+    assert.equal(notifications[0].invoiceId, 'in_failed_once')
+    assert.equal(notifications[0].subscriptionId, SUB_ID)
+  } finally {
+    restore()
+  }
+})
+
+test('3d. Subscription updated to past_due is applied during a pending upgrade', async () => {
+  const { userDoc, restore } = setupHarness()
+
+  try {
+    const req = createSignedWebhookReq({
+      id: 'evt_subscription_past_due_pending_upgrade',
+      type: 'customer.subscription.updated',
+      created: 1700000470,
+      data: {
+        object: {
+          id: SUB_ID,
+          customer: CUSTOMER_ID,
+          status: 'past_due',
+          metadata: { userId: USER_ID },
+          items: {
+            data: [
+              {
+                id: 'si_monthly',
+                price: { id: process.env.STRIPE_MONTHLY_PRICE_ID },
+              },
+            ],
+          },
+          pending_update: {
+            subscription_items: [
+              { price: process.env.STRIPE_PREMIUM_PRICE_ID },
+            ],
+          },
+        },
+      },
+    })
+    const res = createMockRes()
+
+    await handleSubscriptionWebhook(req, res)
+
+    assert.equal(res.statusCode, 200)
+    assert.equal(userDoc.subscriptionStatus, 'past_due')
   } finally {
     restore()
   }

@@ -13,6 +13,8 @@ const notificationSchema = new mongoose.Schema(
         'subscription_expiry_reminder',
         'subscription_expired',
         'payment_succeeded',
+        'payment_failed',
+        'payment_recovered',
       ],
       required: true,
     },
@@ -63,6 +65,30 @@ notificationSchema.index(
       type: 'payment_succeeded',
       invoiceId: { $type: 'string' },
     },
+  },
+)
+
+notificationSchema.index(
+  { invoiceId: 1, type: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      type: 'payment_failed',
+      invoiceId: { $type: 'string' },
+    },
+    name: 'payment_failed_invoice_type_unique',
+  },
+)
+
+notificationSchema.index(
+  { invoiceId: 1, type: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      type: 'payment_recovered',
+      invoiceId: { $type: 'string' },
+    },
+    name: 'payment_recovered_invoice_type_unique',
   },
 )
 

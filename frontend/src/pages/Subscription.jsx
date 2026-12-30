@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useDispatch, useSelector } from 'react-redux'
 import { Link, Navigate, useLocation } from 'react-router-dom'
+import EmbeddedPaymentForm from '../components/EmbeddedPaymentForm'
 import NotificationsPanel from '../components/NotificationsPanel'
 import apiClient from '../services/api'
 import { initializeAuth } from '../redux/authSlice'
@@ -43,6 +44,13 @@ const isConfirmedSubscription = (data) =>
   (data?.subscriptionStatus === 'trialing' ||
     data?.subscriptionStatus === 'active')
 
+const isConfirmedPlan = (data, targetPlan) =>
+  data?.plan === targetPlan &&
+  (targetPlan === 'monthly'
+    ? data?.subscriptionStatus === 'trialing' ||
+      data?.subscriptionStatus === 'active'
+    : data?.subscriptionStatus === 'active')
+
 const formatStorage = (bytes) => {
   if (bytes >= 1024 * 1024 * 1024) {
     return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`
@@ -76,8 +84,16 @@ function Subscription() {
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
-  const [isStartingCheckout, setIsStartingCheckout] = useState(false)
+  const [isStartingEmbeddedPayment, setIsStartingEmbeddedPayment] =
+    useState(false)
   const [startingTargetPlan, setStartingTargetPlan] = useState(null)
+  const [embeddedPayment, setEmbeddedPayment] = useState(null)
+  const [isEmbeddedPaymentVisible, setIsEmbeddedPaymentVisible] =
+    useState(false)
+  const [embeddedPaymentStatus, setEmbeddedPaymentStatus] =
+    useState('idle')
+  const [embeddedPaymentPlan, setEmbeddedPaymentPlan] = useState(null)
+  const [isOpeningPortal, setIsOpeningPortal] = useState(false)
   const [isLoadingPreview, setIsLoadingPreview] = useState(false)
   const [upgradePreview, setUpgradePreview] = useState(null)
   const [isUpgrading, setIsUpgrading] = useState(false)
@@ -89,6 +105,7 @@ function Subscription() {
   const previewRequestInProgress = useRef(false)
   const upgradeRequestInProgress = useRef(false)
   const cancellationRequestInProgress = useRef(false)
+  const portalRequestInProgress = useRef(false)
 
   const isSuccessReturn = location.pathname === '/subscription/success'
   const isCancelReturn = location.pathname === '/subscription/cancel'
@@ -118,16 +135,34 @@ function Subscription() {
             : 'pending',
         )
       }
+      return nextSubscription
     } catch (requestError) {
       setError(
         requestError.response?.data?.message ??
           'Unable to load subscription details.',
       )
+      return null
     } finally {
       setIsLoading(false)
       setIsRefreshingStatus(false)
     }
   }, [accessToken, isSuccessReturn])
+
+  const handlePaymentStatusChange = useCallback(async () => {
+    const nextSubscription = await fetchSubscription({ silent: true })
+
+    if (
+      embeddedPaymentStatus === 'pending' &&
+      embeddedPaymentPlan &&
+      isConfirmedPlan(nextSubscription, embeddedPaymentPlan)
+    ) {
+      setEmbeddedPaymentStatus('confirmed')
+      setEmbeddedPaymentPlan(null)
+      setMessage(
+        `Your ${embeddedPaymentPlan} subscription is confirmed by the backend.`,
+      )
+    }
+  }, [embeddedPaymentPlan, embeddedPaymentStatus, fetchSubscription])
 
   useEffect(() => {
     if (!accessToken || !user) {
@@ -232,23 +267,33 @@ function Subscription() {
     return <Navigate to="/login" replace />
   }
 
-  const handleCheckout = async (targetPlan) => {
+  const handleStartEmbeddedPayment = async (targetPlan) => {
     if (
-      isStartingCheckout ||
+      isStartingEmbeddedPayment ||
+      embeddedPayment ||
+      embeddedPaymentStatus === 'checking' ||
+      embeddedPaymentStatus === 'pending' ||
       checkoutRequestInProgress.current
     ) {
       return
     }
 
+    if (!import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY) {
+      setError(
+        'Stripe is not configured. Set VITE_STRIPE_PUBLISHABLE_KEY and reload this page.',
+      )
+      return
+    }
+
     checkoutRequestInProgress.current = true
-    setIsStartingCheckout(true)
+    setIsStartingEmbeddedPayment(true)
     setStartingTargetPlan(targetPlan)
     setError('')
     setMessage('')
 
     try {
       const response = await apiClient.post(
-        '/subscriptions/checkout',
+        '/subscriptions/embedded',
         { targetPlan },
         {
           headers: {
@@ -256,13 +301,29 @@ function Subscription() {
           },
         },
       )
-      const checkoutUrl = response.data.data.url
+      const paymentData = response.data?.data
+      const expectedIntentType =
+        targetPlan === 'monthly' ? 'setup' : 'payment'
 
-      if (!checkoutUrl) {
-        throw new Error('Checkout URL was not returned.')
+      if (
+        typeof paymentData?.clientSecret !== 'string' ||
+        paymentData.clientSecret === '' ||
+        paymentData.intentType !== expectedIntentType
+      ) {
+        throw new Error(
+          'Stripe payment confirmation details were not returned.',
+        )
       }
 
-      window.location.assign(checkoutUrl)
+      setEmbeddedPayment({
+        clientSecret: paymentData.clientSecret,
+        intentType: paymentData.intentType,
+        plan: paymentData.plan,
+        subscriptionId: paymentData.subscriptionId,
+      })
+      setEmbeddedPaymentPlan(targetPlan)
+      setEmbeddedPaymentStatus('ready')
+      setIsEmbeddedPaymentVisible(true)
     } catch (requestError) {
       const status = requestError.response?.status
       const responseData = requestError.response?.data
@@ -275,13 +336,106 @@ function Subscription() {
         await fetchSubscription({ silent: true })
       } else {
         setError(
-          responseData?.message ?? 'Unable to start checkout.',
+          responseData?.message ??
+            requestError.message ??
+            'Unable to start subscription payment.',
         )
       }
 
-      setIsStartingCheckout(false)
+    } finally {
+      setIsStartingEmbeddedPayment(false)
       setStartingTargetPlan(null)
       checkoutRequestInProgress.current = false
+    }
+  }
+
+  const handleCancelEmbeddedPayment = () => {
+    setIsEmbeddedPaymentVisible(false)
+    setEmbeddedPaymentStatus('cancelled')
+    setMessage(
+      'The payment form was closed. This does not cancel the Stripe subscription; reopen the form to continue or refresh status.',
+    )
+  }
+
+  const handleEmbeddedPaymentConfirmed = async () => {
+    if (!embeddedPayment) {
+      return
+    }
+
+    const targetPlan = embeddedPayment.plan
+    setIsEmbeddedPaymentVisible(false)
+    setEmbeddedPayment(null)
+    setEmbeddedPaymentStatus('checking')
+    setEmbeddedPaymentPlan(targetPlan)
+    setError('')
+    setMessage(
+      'Payment details submitted. Waiting for the backend to confirm your subscription.',
+    )
+
+    for (
+      let attempt = 0;
+      attempt <= MAX_SUCCESS_POLL_ATTEMPTS;
+      attempt += 1
+    ) {
+      const nextSubscription = await fetchSubscription({ silent: true })
+
+      if (isConfirmedPlan(nextSubscription, targetPlan)) {
+        setEmbeddedPaymentStatus('confirmed')
+        setEmbeddedPaymentPlan(null)
+        setMessage(
+          `Your ${targetPlan} subscription is confirmed by the backend.`,
+        )
+        return
+      }
+
+      if (attempt < MAX_SUCCESS_POLL_ATTEMPTS) {
+        await new Promise((resolve) =>
+          window.setTimeout(resolve, SUCCESS_POLL_INTERVAL_MS),
+        )
+      }
+    }
+
+    setEmbeddedPaymentStatus('pending')
+    setMessage(
+      'Payment was submitted, but subscription confirmation is still pending. Refresh status in a moment.',
+    )
+  }
+
+  const handleUpdatePaymentMethod = async () => {
+    if (isOpeningPortal || portalRequestInProgress.current) {
+      return
+    }
+
+    portalRequestInProgress.current = true
+    setIsOpeningPortal(true)
+    setError('')
+    setMessage('')
+
+    try {
+      const response = await apiClient.post(
+        '/subscriptions/portal',
+        {},
+        {
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+          },
+        },
+      )
+      const portalUrl = response.data?.data?.url
+
+      if (!portalUrl) {
+        throw new Error('Stripe Customer Portal URL was not returned.')
+      }
+
+      window.location.assign(portalUrl)
+    } catch (requestError) {
+      setError(
+        requestError.response?.data?.message ??
+          'Unable to open payment method settings.',
+      )
+    } finally {
+      setIsOpeningPortal(false)
+      portalRequestInProgress.current = false
     }
   }
 
@@ -510,15 +664,15 @@ function Subscription() {
                     : `Your ${currentPlanCard.name} subscription is active`
                   : checkoutConfirmation === 'checking'
                     ? 'Confirming your subscription with Stripe...'
-                    : 'Checkout received — awaiting webhook confirmation'}
+                    : 'Subscription request received — awaiting webhook confirmation'}
               </p>
               <p className="mt-1 text-sm opacity-90">
                 {checkoutConfirmation === 'confirmed'
                   ? `You now have ${currentPlanCard.name} access with ${currentPlanCard.storageLabel} storage and up to ${currentPlanCard.projectsLabel}.`
                   : checkoutConfirmation === 'checking'
-                    ? 'Your checkout session succeeded. Checking the backend until Stripe confirms your subscription status.'
+                    ? 'Checking the backend until Stripe confirms your subscription status.'
                     : hasSessionId
-                      ? 'Your checkout return was received, but Stripe confirmation is still pending. Click Refresh status in a moment.'
+                      ? 'Your Stripe return was received, but subscription confirmation is still pending. Click Refresh status in a moment.'
                       : 'Stripe webhook confirmation is required before subscription access is activated.'}
               </p>
               <div className="mt-3 flex flex-wrap gap-3">
@@ -567,6 +721,74 @@ function Subscription() {
             </div>
           )}
 
+          {(embeddedPayment || embeddedPaymentStatus !== 'idle') && (
+            <div className="mt-4 rounded-lg border border-blue-500/40 bg-blue-500/10 p-4">
+              <p className="text-sm font-semibold text-blue-200">
+                {embeddedPaymentStatus === 'confirmed'
+                  ? 'Subscription confirmed'
+                  : embeddedPaymentStatus === 'checking'
+                    ? 'Confirming subscription'
+                    : embeddedPaymentStatus === 'pending'
+                      ? 'Subscription confirmation pending'
+                      : embeddedPaymentStatus === 'cancelled'
+                        ? 'Payment form closed'
+                        : `Complete ${PLAN_CARDS.find(
+                            (card) =>
+                              card.id ===
+                              (embeddedPayment?.plan ??
+                                embeddedPaymentPlan),
+                          )?.name ?? ''} subscription`}
+              </p>
+              {embeddedPayment && isEmbeddedPaymentVisible ? (
+                <EmbeddedPaymentForm
+                  clientSecret={embeddedPayment.clientSecret}
+                  intentType={embeddedPayment.intentType}
+                  plan={embeddedPayment.plan}
+                  onCancel={handleCancelEmbeddedPayment}
+                  onConfirmed={handleEmbeddedPaymentConfirmed}
+                />
+              ) : (
+                <div className="mt-2">
+                  <p className="text-sm text-slate-300">
+                    {embeddedPaymentStatus === 'cancelled'
+                      ? 'This does not cancel the Stripe subscription. Reopen the payment form to continue.'
+                      : embeddedPaymentStatus === 'checking'
+                        ? 'Payment details were submitted. Waiting for webhook-confirmed subscription status...'
+                        : embeddedPaymentStatus === 'pending'
+                          ? 'The backend has not confirmed the subscription yet. Paid access remains controlled by backend status.'
+                          : 'Your subscription status is confirmed by the backend.'}
+                  </p>
+                  {embeddedPaymentStatus === 'cancelled' &&
+                    embeddedPayment && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsEmbeddedPaymentVisible(true)
+                          setEmbeddedPaymentStatus('ready')
+                          setMessage('')
+                        }}
+                        className="mt-3 rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500"
+                      >
+                        Resume payment
+                      </button>
+                    )}
+                  {embeddedPaymentStatus === 'pending' && (
+                    <button
+                      type="button"
+                      disabled={isRefreshingStatus}
+                      onClick={handlePaymentStatusChange}
+                      className="mt-3 rounded-md border border-blue-400/50 px-4 py-2 text-sm font-medium text-blue-100 hover:border-blue-300 disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {isRefreshingStatus
+                        ? 'Refreshing status...'
+                        : 'Refresh status'}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           {error && (
             <p role="alert" className="mt-4 text-sm text-red-400">
               {error}
@@ -590,8 +812,23 @@ function Subscription() {
                     {currentPlanCard.name}
                   </p>
                   <p className="mt-2 text-sm text-slate-400">
-                    Status: {subscription.subscriptionStatus}
+                    Status:{' '}
+                    {subscription.subscriptionStatus === 'past_due'
+                      ? 'Past Due'
+                      : subscription.subscriptionStatus}
                   </p>
+                  {subscription.subscriptionStatus === 'past_due' && (
+                    <div
+                      role="alert"
+                      className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-200"
+                    >
+                      <p className="font-semibold">Past Due</p>
+                      <p className="mt-1">
+                        Your latest payment was unsuccessful. Update your
+                        payment method to restore subscription access.
+                      </p>
+                    </div>
+                  )}
                   <p className="mt-1 text-sm text-slate-400">
                     Cancellation:{' '}
                     {cancellationScheduled ? 'Scheduled' : 'Not scheduled'}
@@ -606,6 +843,18 @@ function Subscription() {
                     Monthly price: $
                     {subscription.monthlyPrice.amount}/month
                   </p>
+                  {subscription.hasStripeCustomer && (
+                    <button
+                      type="button"
+                      disabled={isOpeningPortal}
+                      onClick={handleUpdatePaymentMethod}
+                      className="mt-4 rounded-md border border-slate-700 px-4 py-2 text-sm font-medium text-slate-200 hover:border-slate-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {isOpeningPortal
+                        ? 'Opening Stripe Portal...'
+                        : 'Update Payment Method'}
+                    </button>
+                  )}
                   {subscription.subscriptionEndDate && (
                     <p className="mt-1 text-sm text-slate-400">
                       Subscription end date:{' '}
@@ -696,12 +945,19 @@ function Subscription() {
                             card.id === 'premium') && (
                             <button
                               type="button"
-                              disabled={isStartingCheckout}
-                              onClick={() => handleCheckout(card.id)}
+                              disabled={
+                                isStartingEmbeddedPayment ||
+                                Boolean(embeddedPayment) ||
+                                embeddedPaymentStatus === 'checking' ||
+                                embeddedPaymentStatus === 'pending'
+                              }
+                              onClick={() =>
+                                handleStartEmbeddedPayment(card.id)
+                              }
                               className="mt-5 w-full rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-60"
                             >
                               {startingTargetPlan === card.id
-                                ? 'Opening checkout...'
+                                ? 'Preparing payment...'
                                 : card.id === 'monthly'
                                   ? 'Start Monthly Plan'
                                   : 'Start Premium Plan'}
@@ -815,7 +1071,11 @@ function Subscription() {
           )}
         </section>
 
-        <NotificationsPanel accessToken={accessToken} />
+        <NotificationsPanel
+          accessToken={accessToken}
+          onPaymentStatusChange={handlePaymentStatusChange}
+          refreshIntervalMs={subscription?.hasStripeCustomer ? 10000 : 0}
+        />
       </div>
     </main>
   )

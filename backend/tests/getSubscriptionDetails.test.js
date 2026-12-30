@@ -186,3 +186,27 @@ test('getSubscriptionDetails returns Premium plan limits and price for 5 GB user
     },
   )
 })
+
+test('getSubscriptionDetails ignores stale Premium plan for past_due users', async () => {
+  const storageUsed = 200 * 1024 * 1024
+
+  await runWithUser(
+    {
+      plan: 'premium',
+      storageLimit: PLAN_CONFIG.premium.storageLimitBytes,
+      storageUsed,
+      subscriptionStatus: 'past_due',
+    },
+    8,
+    (res) => {
+      assert.equal(res.statusCode, 200)
+      const data = res.body.data
+      assert.equal(data.plan, 'free')
+      assert.equal(data.subscriptionStatus, 'past_due')
+      assert.equal(data.storageLimit.bytes, PLAN_CONFIG.free.storageLimitBytes)
+      assert.equal(data.storageUsed.bytes, storageUsed)
+      assert.equal(data.remainingStorage.bytes, 0)
+      assert.deepEqual(data.projectUsage, { current: 8, maximum: 1 })
+    },
+  )
+})

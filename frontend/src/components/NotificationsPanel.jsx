@@ -1,4 +1,9 @@
-import { useCallback, useEffect, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from 'react'
 import apiClient from '../services/api'
 
 const formatNotificationDate = (date) => {
@@ -34,19 +39,69 @@ const getNotificationMeta = (type) => {
     }
   }
 
+  if (type === 'payment_failed') {
+    return {
+      label: 'Payment Failed',
+      badgeClass: 'border-red-500/40 bg-red-500/10 text-red-300',
+    }
+  }
+
+  if (type === 'payment_recovered') {
+    return {
+      label: 'Payment Recovered',
+      badgeClass: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300',
+    }
+  }
+
   return {
     label: 'Subscription Update',
     badgeClass: 'border-blue-500/40 bg-blue-500/10 text-blue-300',
   }
 }
 
-function NotificationsPanel({ accessToken, title = 'Notifications' }) {
+function NotificationsPanel({
+  accessToken,
+  title = 'Notifications',
+  onPaymentStatusChange,
+  refreshIntervalMs = 0,
+}) {
   const [notifications, setNotifications] = useState([])
   const [isLoading, setIsLoading] = useState(true)
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [error, setError] = useState('')
   const [markingId, setMarkingId] = useState(null)
   const [isMarkingAll, setIsMarkingAll] = useState(false)
+  const handledPaymentNotificationIds = useRef(new Set())
+
+  const notifyPaymentStatusChanged = useCallback(
+    (nextNotifications) => {
+      const newPaymentNotification = nextNotifications.find(
+        (notification) =>
+          (notification.type === 'payment_failed' ||
+            notification.type === 'payment_recovered') &&
+          !handledPaymentNotificationIds.current.has(
+            notification.id,
+          ),
+      )
+
+      if (!newPaymentNotification) {
+        return
+      }
+
+      nextNotifications.forEach((notification) => {
+        if (
+          notification.type === 'payment_failed' ||
+          notification.type === 'payment_recovered'
+        ) {
+          handledPaymentNotificationIds.current.add(
+            notification.id,
+          )
+        }
+      })
+      onPaymentStatusChange?.()
+    },
+    [onPaymentStatusChange],
+  )
 
   const loadNotifications = useCallback(
     async ({ silent = false } = {}) => {
@@ -67,7 +122,10 @@ function NotificationsPanel({ accessToken, title = 'Notifications' }) {
             Authorization: `Bearer ${accessToken}`,
           },
         })
-        setNotifications(response.data?.data?.notifications ?? [])
+        const nextNotifications =
+          response.data?.data?.notifications ?? []
+        setNotifications(nextNotifications)
+        notifyPaymentStatusChanged(nextNotifications)
       } catch (requestError) {
         setError(
           requestError.response?.data?.message ??
@@ -78,7 +136,7 @@ function NotificationsPanel({ accessToken, title = 'Notifications' }) {
         setIsRefreshing(false)
       }
     },
-    [accessToken],
+    [accessToken, notifyPaymentStatusChanged],
   )
 
   useEffect(() => {
@@ -97,7 +155,10 @@ function NotificationsPanel({ accessToken, title = 'Notifications' }) {
         })
 
         if (isActive) {
-          setNotifications(response.data?.data?.notifications ?? [])
+          const nextNotifications =
+            response.data?.data?.notifications ?? []
+          setNotifications(nextNotifications)
+          notifyPaymentStatusChanged(nextNotifications)
         }
       } catch (requestError) {
         if (isActive) {
@@ -118,7 +179,34 @@ function NotificationsPanel({ accessToken, title = 'Notifications' }) {
     return () => {
       isActive = false
     }
-  }, [accessToken])
+  }, [accessToken, notifyPaymentStatusChanged])
+
+  useEffect(() => {
+    if (
+      !accessToken ||
+      !Number.isFinite(refreshIntervalMs) ||
+      refreshIntervalMs <= 0
+    ) {
+      return
+    }
+
+    let timerId
+    let isActive = true
+
+    const refresh = async () => {
+      await loadNotifications({ silent: true })
+      if (isActive) {
+        timerId = window.setTimeout(refresh, refreshIntervalMs)
+      }
+    }
+
+    timerId = window.setTimeout(refresh, refreshIntervalMs)
+
+    return () => {
+      isActive = false
+      window.clearTimeout(timerId)
+    }
+  }, [accessToken, loadNotifications, refreshIntervalMs])
 
   const handleMarkAsRead = async (notificationId) => {
     if (markingId || isMarkingAll) {

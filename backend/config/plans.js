@@ -45,3 +45,13 @@ export const getPlanConfig = (
 
   return config
 }
+
+export const getEffectivePlanConfig = (user) => {
+  const hasPremiumAccess =
+    user?.subscriptionStatus === 'active' ||
+    user?.subscriptionStatus === 'trialing'
+
+  return hasPremiumAccess
+    ? getPlanConfig(user.plan, user.storageLimit)
+    : PLAN_CONFIG.free
+}

@@ -3,7 +3,7 @@ import path from 'node:path'
 import Project from '../models/Project.js'
 import File from '../models/File.js'
 import User from '../models/User.js'
-import { getPlanConfig } from '../config/plans.js'
+import { getEffectivePlanConfig } from '../config/plans.js'
 import { uploadsDirectory } from '../middleware/uploadMiddleware.js'
 
 export const deleteUploadedFile = async (file) => {
@@ -174,7 +174,7 @@ export const createProject = async (req, res) => {
     user: req.auth.userId,
   })
 
-  const planConfig = getPlanConfig(user.plan, user.storageLimit)
+  const planConfig = getEffectivePlanConfig(user)
   const projectLimit = planConfig.projectLimit
 
   if (projectCount >= projectLimit) {
@@ -740,7 +740,9 @@ export const uploadProjectFile = async (req, res) => {
     })
   }
 
-  if (user.storageUsed + file.size > user.storageLimit) {
+  const storageLimit = getEffectivePlanConfig(user).storageLimitBytes
+
+  if (user.storageUsed + file.size > storageLimit) {
     const cleanupError = await cleanupUploadedFile(file, res)
 
     if (cleanupError) {
@@ -786,7 +788,7 @@ export const uploadProjectFile = async (req, res) => {
     storageUpdate = await User.updateOne(
       {
         _id: req.auth.userId,
-        storageUsed: { $lte: user.storageLimit - file.size },
+        storageUsed: { $lte: storageLimit - file.size },
       },
       {
         $inc: {

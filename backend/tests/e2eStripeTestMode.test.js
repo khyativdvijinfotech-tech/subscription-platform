@@ -4,16 +4,32 @@ import 'dotenv/config'
 import http from 'node:http'
 import jwt from 'jsonwebtoken'
 import mongoose from 'mongoose'
+import { connectTestDB } from '../config/db.js'
 import app from '../app.js'
 import User from '../models/User.js'
 import Notification from '../models/Notification.js'
+import Project from '../models/Project.js'
+import File from '../models/File.js'
 import { PLAN_CONFIG } from '../config/plans.js'
 import { stripe } from '../controllers/subscriptionController.js'
 
 const createdUserIds = []
-const createdStripeCustomerIds = []
+const createdStripeCustomerIds = new Set()
+const createdStripeSubscriptionIds = new Set()
 let server
 let baseUrl
+
+const trackCustomerId = (customerId) => {
+  if (typeof customerId === 'string' && customerId) {
+    createdStripeCustomerIds.add(customerId)
+  }
+}
+
+const trackSubscriptionId = (subscriptionId) => {
+  if (typeof subscriptionId === 'string' && subscriptionId) {
+    createdStripeSubscriptionIds.add(subscriptionId)
+  }
+}
 
 const signToken = (userId) =>
   jwt.sign({ sub: userId.toString(), role: 'user' }, process.env.JWT_SECRET, {
@@ -44,6 +60,35 @@ const attachTestPaymentMethod = async (customerId, pmToken) => {
     },
   })
   return pm.id
+}
+
+const getReturnUrl = () =>
+  `${(process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/+$/, '')}/subscription/success`
+
+const confirmSetupIntentWithCard = async (setupIntentId, paymentMethod) => {
+  const intent = await stripe.setupIntents.retrieve(setupIntentId)
+  const params = { payment_method: paymentMethod }
+  if (intent.automatic_payment_methods?.enabled) {
+    params.return_url = getReturnUrl()
+  }
+  return stripe.setupIntents.confirm(setupIntentId, params)
+}
+
+const confirmPaymentIntentWithCard = async (paymentIntentId, paymentMethod) => {
+  const intent = await stripe.paymentIntents.retrieve(paymentIntentId)
+  const params = { payment_method: paymentMethod }
+  if (intent.automatic_payment_methods?.enabled) {
+    params.return_url = getReturnUrl()
+  }
+  return stripe.paymentIntents.confirm(paymentIntentId, params)
+}
+
+const extractIntentIdFromSecret = (clientSecret, expectedPrefix) => {
+  assert.equal(typeof clientSecret, 'string')
+  assert.ok(clientSecret.startsWith(expectedPrefix))
+  const separatorIndex = clientSecret.indexOf('_secret_')
+  assert.ok(separatorIndex > expectedPrefix.length)
+  return clientSecret.slice(0, separatorIndex)
 }
 
 const apiRequest = async (method, path, token, body) => {
@@ -82,11 +127,25 @@ const sendSignedWebhook = async (event) => {
 }
 
 test.before(async () => {
+  await connectTestDB()
   assert.ok(
     process.env.STRIPE_SECRET_KEY?.startsWith('sk_test_'),
     'Must use Stripe Test Mode key',
   )
-  await mongoose.connect(process.env.MONGO_URI)
+  assert.ok(
+    process.env.STRIPE_WEBHOOK_SECRET?.startsWith('whsec_'),
+    'Must configure Stripe test webhook secret',
+  )
+  assert.ok(process.env.JWT_SECRET, 'Must configure JWT_SECRET')
+  assert.ok(
+    process.env.STRIPE_MONTHLY_PRICE_ID,
+    'Must configure STRIPE_MONTHLY_PRICE_ID',
+  )
+  assert.ok(
+    process.env.STRIPE_PREMIUM_PRICE_ID,
+    'Must configure STRIPE_PREMIUM_PRICE_ID',
+  )
+
   server = http.createServer(app)
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   const { port } = server.address()
@@ -94,6 +153,13 @@ test.before(async () => {
 })
 
 test.after(async () => {
+  for (const subscriptionId of createdStripeSubscriptionIds) {
+    try {
+      await stripe.subscriptions.cancel(subscriptionId)
+    } catch {
+      // Ignore cleanup errors for already canceled/deleted test subscriptions
+    }
+  }
   for (const customerId of createdStripeCustomerIds) {
     try {
       await stripe.customers.del(customerId)
@@ -102,17 +168,21 @@ test.after(async () => {
     }
   }
   if (createdUserIds.length > 0) {
+    await File.deleteMany({ user: { $in: createdUserIds } })
+    await Project.deleteMany({ user: { $in: createdUserIds } })
     await Notification.deleteMany({ user: { $in: createdUserIds } })
     await User.deleteMany({ _id: { $in: createdUserIds } })
   }
   if (server) {
     await new Promise((resolve) => server.close(resolve))
   }
-  await mongoose.disconnect()
+  if (mongoose.connection.readyState !== 0) {
+    await mongoose.disconnect()
+  }
 })
 
-test('Scenario 1 & 6a: Free -> Monthly ($5/mo, 3-day trial) and trial_will_end notification', async () => {
-  const user = await createTempUser('free_to_monthly')
+test('Scenario 1 & 6a: Embedded Monthly SetupIntent with 3-day trial, webhook activation, and trial_will_end notification', async () => {
+  const user = await createTempUser('embedded_monthly_trial')
   const token = signToken(user._id)
 
   const initialMe = await apiRequest('GET', '/api/subscriptions/me', token)
@@ -121,31 +191,56 @@ test('Scenario 1 & 6a: Free -> Monthly ($5/mo, 3-day trial) and trial_will_end n
   assert.equal(initialMe.body.data.storageLimit.bytes, PLAN_CONFIG.free.storageLimitBytes)
   assert.equal(initialMe.body.data.projectUsage.maximum, 1)
 
-  const checkoutRes = await apiRequest('POST', '/api/subscriptions/checkout', token, {
+  const embeddedRes = await apiRequest('POST', '/api/subscriptions/embedded', token, {
     targetPlan: 'monthly',
   })
-  assert.equal(checkoutRes.status, 200)
-  assert.match(checkoutRes.body.data.url, /^https:\/\/checkout\.stripe\.com\//)
+  assert.equal(embeddedRes.status, 200)
+  assert.equal(embeddedRes.body.data.intentType, 'setup')
+  assert.equal(embeddedRes.body.data.plan, 'monthly')
+  assert.equal(embeddedRes.body.data.subscriptionStatus, 'trialing')
+  assert.match(embeddedRes.body.data.subscriptionId, /^sub_/)
+
+  const setupIntentId = extractIntentIdFromSecret(
+    embeddedRes.body.data.clientSecret,
+    'seti_',
+  )
+  trackSubscriptionId(embeddedRes.body.data.subscriptionId)
 
   const updatedUser = await User.findById(user._id)
   assert.ok(updatedUser.stripeCustomerId)
-  createdStripeCustomerIds.push(updatedUser.stripeCustomerId)
+  assert.equal(updatedUser.stripeSubscriptionId, embeddedRes.body.data.subscriptionId)
+  trackCustomerId(updatedUser.stripeCustomerId)
 
-  await attachTestPaymentMethod(updatedUser.stripeCustomerId, 'pm_card_visa')
+  // Subscription must stay free until webhook delivery confirms activation
+  const meBeforeWebhook = await apiRequest('GET', '/api/subscriptions/me', token)
+  assert.equal(meBeforeWebhook.status, 200)
+  assert.equal(meBeforeWebhook.body.data.plan, 'free')
+  assert.equal(meBeforeWebhook.body.data.subscriptionStatus, 'inactive')
 
-  const sub = await stripe.subscriptions.create({
-    customer: updatedUser.stripeCustomerId,
-    items: [{ price: process.env.STRIPE_MONTHLY_PRICE_ID }],
-    trial_period_days: 3,
-    metadata: { userId: user._id.toString() },
-  })
-  assert.equal(sub.status, 'trialing')
+  const subBeforeConfirm = await stripe.subscriptions.retrieve(
+    embeddedRes.body.data.subscriptionId,
+    { expand: ['pending_setup_intent'] },
+  )
+  assert.equal(subBeforeConfirm.status, 'trialing')
+  assert.ok(subBeforeConfirm.trial_end)
+  assert.equal(subBeforeConfirm.pending_setup_intent?.id, setupIntentId)
+
+  const confirmedSetup = await confirmSetupIntentWithCard(
+    setupIntentId,
+    'pm_card_visa',
+  )
+  assert.equal(confirmedSetup.status, 'succeeded')
+
+  const subAfterConfirm = await stripe.subscriptions.retrieve(
+    embeddedRes.body.data.subscriptionId,
+  )
+  assert.equal(subAfterConfirm.status, 'trialing')
 
   const createdWebhook = await sendSignedWebhook({
-    id: `evt_e2e_trial_created_${Date.now()}`,
+    id: `evt_e2e_emb_trial_created_${Date.now()}`,
     type: 'customer.subscription.created',
     created: Math.floor(Date.now() / 1000),
-    data: { object: sub },
+    data: { object: subAfterConfirm },
   })
   assert.equal(createdWebhook.status, 200)
 
@@ -159,10 +254,10 @@ test('Scenario 1 & 6a: Free -> Monthly ($5/mo, 3-day trial) and trial_will_end n
 
   // Scenario 6a: trial_will_end notification
   const trialWillEndWebhook = await sendSignedWebhook({
-    id: `evt_e2e_trial_will_end_${Date.now()}`,
+    id: `evt_e2e_emb_trial_will_end_${Date.now()}`,
     type: 'customer.subscription.trial_will_end',
     created: Math.floor(Date.now() / 1000) + 1,
-    data: { object: sub },
+    data: { object: subAfterConfirm },
   })
   assert.equal(trialWillEndWebhook.status, 200)
 
@@ -175,45 +270,183 @@ test('Scenario 1 & 6a: Free -> Monthly ($5/mo, 3-day trial) and trial_will_end n
   )
 })
 
-test('Scenario 2: Free -> Premium ($10/mo, no trial)', async () => {
-  const user = await createTempUser('free_to_premium')
+test('Scenario 2: Embedded Premium PaymentIntent and webhook-driven subscription activation', async () => {
+  const user = await createTempUser('embedded_premium_pi')
   const token = signToken(user._id)
 
-  const checkoutRes = await apiRequest('POST', '/api/subscriptions/checkout', token, {
+  const embeddedRes = await apiRequest('POST', '/api/subscriptions/embedded', token, {
     targetPlan: 'premium',
   })
-  assert.equal(checkoutRes.status, 200)
-  assert.match(checkoutRes.body.data.url, /^https:\/\/checkout\.stripe\.com\//)
+  assert.equal(embeddedRes.status, 200)
+  assert.equal(embeddedRes.body.data.intentType, 'payment')
+  assert.equal(embeddedRes.body.data.plan, 'premium')
+  assert.equal(embeddedRes.body.data.subscriptionStatus, 'incomplete')
+  assert.match(embeddedRes.body.data.subscriptionId, /^sub_/)
+
+  const paymentIntentId = extractIntentIdFromSecret(
+    embeddedRes.body.data.clientSecret,
+    'pi_',
+  )
+  trackSubscriptionId(embeddedRes.body.data.subscriptionId)
 
   const updatedUser = await User.findById(user._id)
-  createdStripeCustomerIds.push(updatedUser.stripeCustomerId)
+  assert.ok(updatedUser.stripeCustomerId)
+  assert.equal(updatedUser.stripeSubscriptionId, embeddedRes.body.data.subscriptionId)
+  trackCustomerId(updatedUser.stripeCustomerId)
 
-  await attachTestPaymentMethod(updatedUser.stripeCustomerId, 'pm_card_visa')
+  const incompleteSub = await stripe.subscriptions.retrieve(
+    embeddedRes.body.data.subscriptionId,
+  )
+  assert.equal(incompleteSub.status, 'incomplete')
+  assert.equal(incompleteSub.trial_end, null)
 
-  const sub = await stripe.subscriptions.create({
-    customer: updatedUser.stripeCustomerId,
-    items: [{ price: process.env.STRIPE_PREMIUM_PRICE_ID }],
-    metadata: { userId: user._id.toString() },
-    expand: ['latest_invoice'],
+  // Delivering subscription.created while incomplete must NOT activate Premium
+  const createdBeforePaymentWebhook = await sendSignedWebhook({
+    id: `evt_e2e_emb_prem_created_${Date.now()}`,
+    type: 'customer.subscription.created',
+    created: Math.floor(Date.now() / 1000),
+    data: { object: incompleteSub },
   })
-  assert.equal(sub.status, 'active')
-  assert.equal(sub.trial_end, null)
+  assert.equal(createdBeforePaymentWebhook.status, 200)
+
+  const meBeforePayment = await apiRequest('GET', '/api/subscriptions/me', token)
+  assert.equal(meBeforePayment.status, 200)
+  assert.equal(meBeforePayment.body.data.plan, 'free')
+  assert.equal(meBeforePayment.body.data.storageLimit.bytes, PLAN_CONFIG.free.storageLimitBytes)
+
+  const confirmedPayment = await confirmPaymentIntentWithCard(
+    paymentIntentId,
+    'pm_card_visa',
+  )
+  assert.equal(confirmedPayment.status, 'succeeded')
+
+  const activeSub = await stripe.subscriptions.retrieve(
+    embeddedRes.body.data.subscriptionId,
+    { expand: ['latest_invoice'] },
+  )
+  assert.equal(activeSub.status, 'active')
+  assert.equal(activeSub.trial_end, null)
+  assert.equal(activeSub.latest_invoice.status, 'paid')
 
   const paidWebhook = await sendSignedWebhook({
-    id: `evt_e2e_prem_paid_${Date.now()}`,
+    id: `evt_e2e_emb_prem_paid_${Date.now()}`,
     type: 'invoice.paid',
-    created: Math.floor(Date.now() / 1000),
-    data: { object: sub.latest_invoice },
+    created: Math.floor(Date.now() / 1000) + 1,
+    data: { object: activeSub.latest_invoice },
   })
   assert.equal(paidWebhook.status, 200)
 
-  const meRes = await apiRequest('GET', '/api/subscriptions/me', token)
-  assert.equal(meRes.status, 200)
-  assert.equal(meRes.body.data.plan, 'premium')
-  assert.equal(meRes.body.data.subscriptionStatus, 'active')
-  assert.equal(meRes.body.data.monthlyPrice.amount, 10)
-  assert.equal(meRes.body.data.storageLimit.bytes, PLAN_CONFIG.premium.storageLimitBytes)
-  assert.equal(meRes.body.data.projectUsage.maximum, 10)
+  const meAfterActivation = await apiRequest('GET', '/api/subscriptions/me', token)
+  assert.equal(meAfterActivation.status, 200)
+  assert.equal(meAfterActivation.body.data.plan, 'premium')
+  assert.equal(meAfterActivation.body.data.subscriptionStatus, 'active')
+  assert.equal(meAfterActivation.body.data.monthlyPrice.amount, 10)
+  assert.equal(meAfterActivation.body.data.storageLimit.bytes, PLAN_CONFIG.premium.storageLimitBytes)
+  assert.equal(meAfterActivation.body.data.projectUsage.maximum, 10)
+
+  const notifRes = await apiRequest('GET', '/api/notifications', token)
+  assert.equal(notifRes.status, 200)
+  assert.ok(
+    notifRes.body.data.notifications.some(
+      (n) => n.type === 'payment_succeeded',
+    ),
+  )
+})
+
+test('Scenario 2b: Embedded Premium payment failure and recovery via webhooks', async () => {
+  const user = await createTempUser('embedded_failure_recovery')
+  const token = signToken(user._id)
+
+  const embeddedRes = await apiRequest('POST', '/api/subscriptions/embedded', token, {
+    targetPlan: 'premium',
+  })
+  assert.equal(embeddedRes.status, 200)
+  assert.equal(embeddedRes.body.data.intentType, 'payment')
+
+  const paymentIntentId = extractIntentIdFromSecret(
+    embeddedRes.body.data.clientSecret,
+    'pi_',
+  )
+  trackSubscriptionId(embeddedRes.body.data.subscriptionId)
+
+  const updatedUser = await User.findById(user._id)
+  trackCustomerId(updatedUser.stripeCustomerId)
+
+  let declineError = null
+  try {
+    await confirmPaymentIntentWithCard(paymentIntentId, 'pm_card_chargeDeclined')
+  } catch (error) {
+    declineError = error
+  }
+  assert.ok(declineError, 'Expected card decline error on initial confirmation')
+  assert.equal(declineError.code, 'card_declined')
+
+  const failedSub = await stripe.subscriptions.retrieve(
+    embeddedRes.body.data.subscriptionId,
+    { expand: ['latest_invoice'] },
+  )
+  assert.equal(failedSub.status, 'incomplete')
+  assert.notEqual(failedSub.latest_invoice.status, 'paid')
+
+  const failedWebhook = await sendSignedWebhook({
+    id: `evt_e2e_emb_fail_${Date.now()}`,
+    type: 'invoice.payment_failed',
+    created: Math.floor(Date.now() / 1000),
+    data: { object: failedSub.latest_invoice },
+  })
+  assert.equal(failedWebhook.status, 200)
+
+  const meAfterFailure = await apiRequest('GET', '/api/subscriptions/me', token)
+  assert.equal(meAfterFailure.status, 200)
+  assert.equal(meAfterFailure.body.data.plan, 'free')
+  assert.equal(meAfterFailure.body.data.subscriptionStatus, 'incomplete')
+  assert.equal(meAfterFailure.body.data.storageLimit.bytes, PLAN_CONFIG.free.storageLimitBytes)
+  assert.equal(meAfterFailure.body.data.projectUsage.maximum, 1)
+
+  const notifAfterFailure = await apiRequest('GET', '/api/notifications', token)
+  assert.equal(notifAfterFailure.status, 200)
+  assert.ok(
+    notifAfterFailure.body.data.notifications.some(
+      (n) => n.type === 'payment_failed',
+    ),
+  )
+
+  // Recover payment on the same PaymentIntent with a valid card
+  const recoveredPayment = await confirmPaymentIntentWithCard(
+    paymentIntentId,
+    'pm_card_visa',
+  )
+  assert.equal(recoveredPayment.status, 'succeeded')
+
+  const recoveredSub = await stripe.subscriptions.retrieve(
+    embeddedRes.body.data.subscriptionId,
+    { expand: ['latest_invoice'] },
+  )
+  assert.equal(recoveredSub.status, 'active')
+  assert.equal(recoveredSub.latest_invoice.status, 'paid')
+
+  const recoveredWebhook = await sendSignedWebhook({
+    id: `evt_e2e_emb_recover_${Date.now()}`,
+    type: 'invoice.paid',
+    created: Math.floor(Date.now() / 1000) + 1,
+    data: { object: recoveredSub.latest_invoice },
+  })
+  assert.equal(recoveredWebhook.status, 200)
+
+  const meAfterRecovery = await apiRequest('GET', '/api/subscriptions/me', token)
+  assert.equal(meAfterRecovery.status, 200)
+  assert.equal(meAfterRecovery.body.data.plan, 'premium')
+  assert.equal(meAfterRecovery.body.data.subscriptionStatus, 'active')
+  assert.equal(meAfterRecovery.body.data.monthlyPrice.amount, 10)
+  assert.equal(meAfterRecovery.body.data.storageLimit.bytes, PLAN_CONFIG.premium.storageLimitBytes)
+  assert.equal(meAfterRecovery.body.data.projectUsage.maximum, 10)
+
+  const notifAfterRecovery = await apiRequest('GET', '/api/notifications', token)
+  assert.equal(notifAfterRecovery.status, 200)
+  const recoveryTypes = notifAfterRecovery.body.data.notifications.map((n) => n.type)
+  assert.ok(recoveryTypes.includes('payment_failed'))
+  assert.ok(recoveryTypes.includes('payment_recovered'))
+  assert.ok(recoveryTypes.includes('payment_succeeded'))
 })
 
 test('Scenario 3, 5 & 6b/6c: Monthly -> Premium preview & upgrade, payment_succeeded, cancel & expiry', async () => {
@@ -225,7 +458,7 @@ test('Scenario 3, 5 & 6b/6c: Monthly -> Premium preview & upgrade, payment_succe
     name: user.name,
     metadata: { userId: user._id.toString() },
   })
-  createdStripeCustomerIds.push(customer.id)
+  trackCustomerId(customer.id)
   await User.updateOne({ _id: user._id }, { $set: { stripeCustomerId: customer.id } })
   await attachTestPaymentMethod(customer.id, 'pm_card_visa')
 
@@ -235,6 +468,7 @@ test('Scenario 3, 5 & 6b/6c: Monthly -> Premium preview & upgrade, payment_succe
     metadata: { userId: user._id.toString() },
     expand: ['latest_invoice'],
   })
+  trackSubscriptionId(sub.id)
   const originalPeriodEnd = sub.items.data[0].current_period_end
 
   await sendSignedWebhook({
@@ -316,7 +550,7 @@ test('Scenario 4: Failed upgrade payment preserves Monthly access and handles pe
     name: user.name,
     metadata: { userId: user._id.toString() },
   })
-  createdStripeCustomerIds.push(customer.id)
+  trackCustomerId(customer.id)
   await User.updateOne({ _id: user._id }, { $set: { stripeCustomerId: customer.id } })
   await attachTestPaymentMethod(customer.id, 'pm_card_visa')
 
@@ -326,6 +560,7 @@ test('Scenario 4: Failed upgrade payment preserves Monthly access and handles pe
     metadata: { userId: user._id.toString() },
     expand: ['latest_invoice'],
   })
+  trackSubscriptionId(sub.id)
 
   await sendSignedWebhook({
     id: `evt_e2e_fail_init_${Date.now()}`,

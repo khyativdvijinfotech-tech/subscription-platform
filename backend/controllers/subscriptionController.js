@@ -2,7 +2,11 @@ import Stripe from 'stripe'
 import Notification from '../models/Notification.js'
 import Project from '../models/Project.js'
 import User from '../models/User.js'
-import { getPlanConfig, PLAN_CONFIG } from '../config/plans.js'
+import {
+  getEffectivePlanConfig,
+  getPlanConfig,
+  PLAN_CONFIG,
+} from '../config/plans.js'
 
 export const stripe = new Stripe(process.env.STRIPE_SECRET_KEY)
 
@@ -717,6 +721,90 @@ const createPaymentSucceededNotification = async (
   }
 }
 
+const createPaymentFailedNotification = async (
+  userId,
+  subscriptionId,
+  eventId,
+  invoice,
+) => {
+  const invoiceId = getStringId(invoice?.id) ?? eventId
+
+  try {
+    await Notification.updateOne(
+      {
+        invoiceId,
+        type: 'payment_failed',
+      },
+      {
+        $setOnInsert: {
+          user: userId,
+          type: 'payment_failed',
+          message:
+            'Your subscription payment could not be processed. Please update your payment method.',
+          subscriptionId,
+          invoiceId,
+          isRead: false,
+        },
+      },
+      {
+        upsert: true,
+      },
+    )
+  } catch (error) {
+    if (error?.code === 11000) {
+      return
+    }
+
+    throw error
+  }
+}
+
+const createPaymentRecoveredNotification = async (
+  userId,
+  subscriptionId,
+  eventId,
+  invoice,
+) => {
+  const invoiceId = getStringId(invoice?.id) ?? eventId
+  const failedNotification = await Notification.exists({
+    invoiceId,
+    type: 'payment_failed',
+  })
+
+  if (!failedNotification) {
+    return
+  }
+
+  try {
+    await Notification.updateOne(
+      {
+        invoiceId,
+        type: 'payment_recovered',
+      },
+      {
+        $setOnInsert: {
+          user: userId,
+          type: 'payment_recovered',
+          message:
+            'Your payment was recovered. Your subscription is active again.',
+          subscriptionId,
+          invoiceId,
+          isRead: false,
+        },
+      },
+      {
+        upsert: true,
+      },
+    )
+  } catch (error) {
+    if (error?.code === 11000) {
+      return
+    }
+
+    throw error
+  }
+}
+
 const completeInvoiceWebhookEvent = async (
   eventType,
   userId,
@@ -740,6 +828,9 @@ const completeInvoiceWebhookEvent = async (
   }
 
   const isPaidInvoice = eventType === 'invoice.paid'
+  const isPaymentFailed = eventType === 'invoice.payment_failed'
+  const skipActiveStateSync =
+    isPaymentFailed && subscriptionStatus === 'active'
   const isPremiumPriceSubscription =
     hasPremiumPrice(subscription)
   const isPendingPremiumUpgrade =
@@ -749,27 +840,33 @@ const completeInvoiceWebhookEvent = async (
     getInvoiceSubscriptionId(invoice) === subscriptionId &&
     hasPremiumPriceOnInvoice(invoice) &&
     (isPremiumPriceSubscription || isPendingPremiumUpgrade)
-  const hasPremiumAccess =
-    subscriptionStatus === 'active' ||
-    subscriptionStatus === 'trialing'
   const subscriptionEndDate = getSubscriptionEndDate(subscription)
 
   const setFields = {
     stripeSubscriptionId: subscriptionId,
-    subscriptionStatus,
   }
 
-  if (isPremiumUpgradeInvoice) {
-    setFields.plan = 'premium'
-    setFields.storageLimit = PLAN_CONFIG.premium.storageLimitBytes
-  } else if (
-    !isPremiumPriceSubscription &&
-    !isPendingPremiumUpgrade
-  ) {
-    setFields.plan = hasPremiumAccess ? 'premium' : 'free'
-    setFields.storageLimit = hasPremiumAccess
-      ? PREMIUM_STORAGE_LIMIT
-      : FREE_STORAGE_LIMIT
+  if (!skipActiveStateSync) {
+    const hasPremiumAccess =
+      subscriptionStatus === 'active' ||
+      subscriptionStatus === 'trialing'
+    setFields.subscriptionStatus = subscriptionStatus
+
+    if (
+      isPremiumUpgradeInvoice ||
+      (isPaidInvoice && isPremiumPriceSubscription)
+    ) {
+      setFields.plan = 'premium'
+      setFields.storageLimit = PLAN_CONFIG.premium.storageLimitBytes
+    } else if (
+      !isPremiumPriceSubscription &&
+      !isPendingPremiumUpgrade
+    ) {
+      setFields.plan = hasPremiumAccess ? 'premium' : 'free'
+      setFields.storageLimit = hasPremiumAccess
+        ? PREMIUM_STORAGE_LIMIT
+        : FREE_STORAGE_LIMIT
+    }
   }
 
   if (!isPaidInvoice) {
@@ -777,7 +874,7 @@ const completeInvoiceWebhookEvent = async (
     setFields['processedWebhookEvents.$.processedAt'] = new Date()
   }
 
-  if (subscriptionEndDate) {
+  if (subscriptionEndDate && !skipActiveStateSync) {
     setFields.subscriptionEndDate = subscriptionEndDate
   }
 
@@ -814,7 +911,20 @@ const completeInvoiceWebhookEvent = async (
       invoice,
       subscriptionEndDate,
     )
+    await createPaymentRecoveredNotification(
+      userId,
+      subscriptionId,
+      eventId,
+      invoice,
+    )
     await completeWebhookEvent(userId, eventId)
+  } else if (isPaymentFailed) {
+    await createPaymentFailedNotification(
+      userId,
+      subscriptionId,
+      eventId,
+      invoice,
+    )
   }
 
   return 'applied'
@@ -1152,7 +1262,8 @@ const processSubscriptionWebhookEvent = async (event) => {
         event.type ===
           'customer.subscription.pending_update_expired' ||
         (event.type === 'customer.subscription.updated' &&
-          !isConfirmedPremium))
+          !isConfirmedPremium &&
+          subscription.status !== 'past_due'))
     ) {
       await completeWebhookEvent(user._id, event.id)
       return
@@ -1384,9 +1495,9 @@ export const getSubscriptionDetails = async (req, res) => {
     })
   }
 
-  const planConfig = getPlanConfig(user.plan, user.storageLimit)
+  const planConfig = getEffectivePlanConfig(user)
   const plan =
-    user.plan === 'premium' &&
+    planConfig.id === 'premium' &&
     user.storageLimit === PLAN_CONFIG.monthly.storageLimitBytes
       ? PLAN_CONFIG.monthly.id
       : planConfig.id
@@ -1462,6 +1573,7 @@ export const getSubscriptionDetails = async (req, res) => {
     data: {
       plan,
       subscriptionStatus: user.subscriptionStatus,
+      hasStripeCustomer: Boolean(user.stripeCustomerId),
       monthlyPrice: {
         amount: planConfig.price,
         currency: planConfig.currency,
@@ -1490,6 +1602,103 @@ export const getSubscriptionDetails = async (req, res) => {
       subscriptionEndDate,
     },
   })
+}
+
+export const createCustomerPortalSession = async (req, res) => {
+  let user
+
+  try {
+    user = await User.findById(req.auth.userId)
+  } catch (error) {
+    console.error(
+      'Unable to fetch user for Customer Portal:',
+      error,
+    )
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to open payment method settings.',
+    })
+  }
+
+  if (!user) {
+    return res.status(404).json({
+      success: false,
+      message: 'User not found.',
+    })
+  }
+
+  if (!user.stripeCustomerId) {
+    return res.status(409).json({
+      success: false,
+      message: 'No Stripe customer is associated with this account.',
+    })
+  }
+
+  const frontendUrl = process.env.FRONTEND_URL
+
+  if (!frontendUrl) {
+    console.error(
+      'FRONTEND_URL is not configured for the Stripe Customer Portal.',
+    )
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to open payment method settings.',
+    })
+  }
+
+  let returnUrl
+
+  try {
+    const frontendOrigin = new URL(frontendUrl)
+    if (
+      frontendOrigin.protocol !== 'http:' &&
+      frontendOrigin.protocol !== 'https:'
+    ) {
+      throw new Error('FRONTEND_URL must use HTTP or HTTPS.')
+    }
+
+    returnUrl = new URL('/subscription', frontendOrigin).toString()
+  } catch (error) {
+    console.error(
+      'FRONTEND_URL is invalid for the Stripe Customer Portal:',
+      error,
+    )
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to open payment method settings.',
+    })
+  }
+
+  try {
+    const session = await stripe.billingPortal.sessions.create({
+      customer: user.stripeCustomerId,
+      return_url: returnUrl,
+    })
+
+    if (typeof session.url !== 'string' || session.url === '') {
+      throw new Error('Stripe Customer Portal URL was not returned.')
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        url: session.url,
+      },
+    })
+  } catch (error) {
+    console.error(
+      'Unable to create Stripe Customer Portal session:',
+      error,
+    )
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to open payment method settings.',
+    })
+  }
 }
 
 export const cancelSubscription = async (req, res) => {
@@ -1929,6 +2138,218 @@ export const upgradeSubscription = async (req, res) => {
       upgradePending: true,
       subscriptionId: updatedSubscription.id,
       targetPlan: 'premium',
+    },
+  })
+}
+
+export const createEmbeddedSubscription = async (req, res) => {
+  const body = req.body ?? {}
+
+  if (typeof body !== 'object' || Array.isArray(body)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Request body must be a JSON object.',
+    })
+  }
+
+  const targetPlan = body.targetPlan ?? 'monthly'
+
+  if (targetPlan !== 'monthly' && targetPlan !== 'premium') {
+    return res.status(400).json({
+      success: false,
+      message: 'targetPlan must be either monthly or premium.',
+    })
+  }
+
+  let user
+
+  try {
+    user = await User.findById(req.auth.userId)
+  } catch (error) {
+    console.error(
+      'Unable to fetch user for embedded subscription:',
+      error,
+    )
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to fetch user.',
+    })
+  }
+
+  if (!user) {
+    return res.status(404).json({
+      success: false,
+      message: 'User not found.',
+    })
+  }
+
+  if (
+    user.subscriptionStatus === 'active' ||
+    user.subscriptionStatus === 'trialing'
+  ) {
+    return res.status(409).json({
+      success: false,
+      message:
+        'An active or trialing subscription already exists. An upgrade flow is required.',
+      data: {
+        upgradeRequired: true,
+      },
+    })
+  }
+
+  const priceId =
+    targetPlan === 'monthly'
+      ? process.env.STRIPE_MONTHLY_PRICE_ID
+      : process.env.STRIPE_PREMIUM_PRICE_ID
+
+  if (!priceId) {
+    console.error(
+      `Stripe price is not configured for the ${targetPlan} plan.`,
+    )
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to start subscription payment.',
+    })
+  }
+
+  let customerId = user.stripeCustomerId
+
+  try {
+    if (!customerId) {
+      const customer = await stripe.customers.create({
+        email: user.email,
+        name: user.name,
+        metadata: {
+          userId: req.auth.userId,
+        },
+      })
+      customerId = customer.id
+
+      const customerUpdate = await User.updateOne(
+        { _id: req.auth.userId },
+        { $set: { stripeCustomerId: customerId } },
+      )
+
+      if (customerUpdate.matchedCount !== 1) {
+        throw new Error('Unable to save Stripe customer.')
+      }
+    } else {
+      await stripe.customers.update(customerId, {
+        metadata: {
+          userId: req.auth.userId,
+        },
+      })
+    }
+  } catch (error) {
+    console.error(
+      'Unable to prepare Stripe customer for embedded subscription:',
+      error,
+    )
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to prepare Stripe customer.',
+    })
+  }
+
+  let subscription
+
+  try {
+    const subscriptionParams = {
+      customer: customerId,
+      items: [{ price: priceId }],
+      payment_behavior: 'default_incomplete',
+      payment_settings: {
+        save_default_payment_method: 'on_subscription',
+      },
+      metadata: {
+        userId: req.auth.userId,
+      },
+      expand:
+        targetPlan === 'monthly'
+          ? ['pending_setup_intent']
+          : ['latest_invoice.confirmation_secret'],
+    }
+
+    if (targetPlan === 'monthly') {
+      subscriptionParams.trial_period_days = 3
+    }
+
+    subscription = await stripe.subscriptions.create(
+      subscriptionParams,
+    )
+  } catch (error) {
+    console.error(
+      'Unable to create Stripe embedded subscription:',
+      error,
+    )
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to start subscription payment.',
+    })
+  }
+
+  try {
+    const subscriptionUpdate = await User.updateOne(
+      {
+        _id: req.auth.userId,
+        stripeCustomerId: customerId,
+      },
+      {
+        $set: {
+          stripeSubscriptionId: subscription.id,
+        },
+      },
+    )
+
+    if (subscriptionUpdate.matchedCount !== 1) {
+      throw new Error('Unable to save Stripe subscription.')
+    }
+  } catch (error) {
+    console.error(
+      'Unable to save Stripe subscription for embedded payment:',
+      error,
+    )
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to start subscription payment.',
+    })
+  }
+
+  const latestInvoice =
+    typeof subscription.latest_invoice === 'object' &&
+    subscription.latest_invoice !== null
+      ? subscription.latest_invoice
+      : null
+  const clientSecret =
+    targetPlan === 'monthly'
+      ? subscription.pending_setup_intent?.client_secret
+      : latestInvoice?.confirmation_secret?.client_secret ??
+        latestInvoice?.payment_intent?.client_secret
+
+  if (typeof clientSecret !== 'string' || clientSecret === '') {
+    console.error(
+      `Stripe did not return a client secret for ${targetPlan} embedded subscription ${subscription.id}.`,
+    )
+
+    return res.status(502).json({
+      success: false,
+      message: 'Unable to prepare subscription payment confirmation.',
+    })
+  }
+
+  return res.status(200).json({
+    success: true,
+    data: {
+      clientSecret,
+      intentType: targetPlan === 'monthly' ? 'setup' : 'payment',
+      subscriptionId: subscription.id,
+      plan: targetPlan,
+      subscriptionStatus: subscription.status,
     },
   })
 }
