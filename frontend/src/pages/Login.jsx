@@ -61,7 +61,15 @@ function Login() {
 
       setAccessToken(accessToken)
       dispatch(setCredentials({ accessToken, user }))
-      navigate('/dashboard', { replace: true })
+      const returnTo = location.state?.from
+      navigate(
+        typeof returnTo === 'string' &&
+          returnTo.startsWith('/') &&
+          !returnTo.startsWith('//')
+          ? returnTo
+          : '/dashboard',
+        { replace: true },
+      )
     } catch (requestError) {
       setError(
         requestError.response?.data?.message ??

@@ -53,6 +53,13 @@ const getNotificationMeta = (type) => {
     }
   }
 
+  if (type === 'team_invitation') {
+    return {
+      label: 'Team Invitation',
+      badgeClass: 'border-blue-500/40 bg-blue-500/10 text-blue-300',
+    }
+  }
+
   return {
     label: 'Subscription Update',
     badgeClass: 'border-blue-500/40 bg-blue-500/10 text-blue-300',
@@ -64,6 +71,7 @@ function NotificationsPanel({
   title = 'Notifications',
   onPaymentStatusChange,
   refreshIntervalMs = 0,
+  enableInvitationActions = false,
 }) {
   const [notifications, setNotifications] = useState([])
   const [isLoading, setIsLoading] = useState(true)
@@ -71,6 +79,12 @@ function NotificationsPanel({
   const [error, setError] = useState('')
   const [markingId, setMarkingId] = useState(null)
   const [isMarkingAll, setIsMarkingAll] = useState(false)
+  const [respondingInvitationId, setRespondingInvitationId] =
+    useState(null)
+  const [invitationActionMessages, setInvitationActionMessages] =
+    useState({})
+  const [invitationActionErrors, setInvitationActionErrors] =
+    useState({})
   const handledPaymentNotificationIds = useRef(new Set())
 
   const notifyPaymentStatusChanged = useCallback(
@@ -279,6 +293,81 @@ function NotificationsPanel({
     }
   }
 
+  const handleInvitationAction = async (notification, action) => {
+    if (
+      respondingInvitationId !== null ||
+      !notification.invitationId ||
+      !notification.actions?.includes(action)
+    ) {
+      return
+    }
+
+    setRespondingInvitationId(notification.id)
+    setInvitationActionMessages((current) => ({
+      ...current,
+      [notification.id]: '',
+    }))
+    setInvitationActionErrors((current) => ({
+      ...current,
+      [notification.id]: '',
+    }))
+
+    const config = {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    }
+
+    try {
+      const tokenResponse = await apiClient.get(
+        `/invitations/${notification.invitationId}/action-token`,
+        config,
+      )
+      const actionToken = tokenResponse.data?.data?.token
+
+      if (typeof actionToken !== 'string' || actionToken.length === 0) {
+        throw new Error('Unable to authorize this invitation action.')
+      }
+
+      const response = await apiClient.post(
+        `/invitations/${notification.invitationId}/${action}`,
+        { token: actionToken },
+        config,
+      )
+
+      setNotifications((current) =>
+        current.map((item) =>
+          item.id === notification.id
+            ? {
+                ...item,
+                invitationStatus:
+                  action === 'accept' ? 'accepted' : 'declined',
+                actions: [],
+              }
+            : item,
+        ),
+      )
+      setInvitationActionMessages((current) => ({
+        ...current,
+        [notification.id]:
+          response.data?.message ??
+          (action === 'accept'
+            ? 'Invitation accepted.'
+            : 'Invitation declined.'),
+      }))
+    } catch (requestError) {
+      setInvitationActionErrors((current) => ({
+        ...current,
+        [notification.id]:
+          requestError.response?.data?.message ??
+          requestError.message ??
+          'Unable to respond to this invitation.',
+      }))
+    } finally {
+      setRespondingInvitationId(null)
+    }
+  }
+
   const unreadCount = notifications.filter(
     (notification) => !notification.isRead,
   ).length
@@ -381,6 +470,68 @@ function NotificationsPanel({
                       <p className="text-xs text-slate-500">
                         {formatNotificationDate(notification.createdAt)}
                       </p>
+                    )}
+
+                    {notification.type === 'team_invitation' && (
+                      <div className="pt-1">
+                        <p className="text-xs capitalize text-slate-400">
+                          Invitation status: {notification.invitationStatus}
+                        </p>
+                        {invitationActionMessages[notification.id] && (
+                          <p
+                            role="status"
+                            className="mt-2 text-sm text-emerald-400"
+                          >
+                            {invitationActionMessages[notification.id]}
+                          </p>
+                        )}
+                        {invitationActionErrors[notification.id] && (
+                          <p
+                            role="alert"
+                            className="mt-2 text-sm text-red-400"
+                          >
+                            {invitationActionErrors[notification.id]}
+                          </p>
+                        )}
+                        {enableInvitationActions &&
+                          notification.actions?.length > 0 && (
+                          <div className="mt-3 flex gap-2">
+                            <button
+                              type="button"
+                              disabled={
+                                respondingInvitationId !== null
+                              }
+                              onClick={() =>
+                                handleInvitationAction(
+                                  notification,
+                                  'accept',
+                                )
+                              }
+                              className="rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-60"
+                            >
+                              {respondingInvitationId ===
+                              notification.id
+                                ? 'Processing...'
+                                : 'Accept'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={
+                                respondingInvitationId !== null
+                              }
+                              onClick={() =>
+                                handleInvitationAction(
+                                  notification,
+                                  'decline',
+                                )
+                              }
+                              className="rounded-md border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-500 disabled:cursor-not-allowed disabled:opacity-60"
+                            >
+                              Decline
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     )}
                   </div>
 

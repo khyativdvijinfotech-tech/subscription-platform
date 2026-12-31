@@ -15,6 +15,7 @@ const notificationSchema = new mongoose.Schema(
         'payment_succeeded',
         'payment_failed',
         'payment_recovered',
+        'team_invitation',
       ],
       required: true,
     },
@@ -24,7 +25,28 @@ const notificationSchema = new mongoose.Schema(
     },
     subscriptionId: {
       type: String,
-      required: true,
+      required() {
+        return this.type !== 'team_invitation'
+      },
+    },
+    invitationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'TeamInvitation',
+      required() {
+        return this.type === 'team_invitation'
+      },
+    },
+    inviterName: {
+      type: String,
+      required() {
+        return this.type === 'team_invitation'
+      },
+    },
+    projectName: {
+      type: String,
+      required() {
+        return this.type === 'team_invitation'
+      },
     },
     invoiceId: {
       type: String,

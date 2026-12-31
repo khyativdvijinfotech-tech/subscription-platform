@@ -11,7 +11,6 @@ import {
 export const stripe = new Stripe(process.env.STRIPE_SECRET_KEY)
 
 const FREE_STORAGE_LIMIT = PLAN_CONFIG.free.storageLimitBytes
-const PREMIUM_STORAGE_LIMIT = PLAN_CONFIG.monthly.storageLimitBytes
 
 const supportedSubscriptionStatuses = new Set([
   'active',
@@ -348,19 +347,18 @@ const completeWebhookEvent = async (
       )
     }
 
+    const hasPremiumAccess =
+      subscriptionStatus === 'active' ||
+      subscriptionStatus === 'trialing'
+    const plan = hasPremiumAccess
+      ? getPlanForSubscription(subscription)
+      : 'free'
+
     const update = {
       stripeSubscriptionId: subscription.id,
       subscriptionStatus,
-      plan:
-        subscriptionStatus === 'active' ||
-        subscriptionStatus === 'trialing'
-          ? 'premium'
-          : 'free',
-      storageLimit:
-        subscriptionStatus === 'active' ||
-        subscriptionStatus === 'trialing'
-          ? PREMIUM_STORAGE_LIMIT
-          : FREE_STORAGE_LIMIT,
+      plan,
+      storageLimit: PLAN_CONFIG[plan].storageLimitBytes,
       subscriptionEndDate: getSubscriptionEndDate(subscription),
     }
 
@@ -438,6 +436,7 @@ const completeTrialStartWebhookEvent = async (
   subscription,
   eventCreatedAt,
 ) => {
+  const plan = getPlanForSubscription(subscription)
   const trialEndDate = getTrialEndDate(subscription)
   const subscriptionEndDate =
     getSubscriptionEndDate(subscription) ?? trialEndDate
@@ -448,8 +447,8 @@ const completeTrialStartWebhookEvent = async (
       'processedWebhookEvents.$.processedAt': new Date(),
       stripeSubscriptionId: subscription.id,
       subscriptionStatus: 'trialing',
-      plan: 'premium',
-      storageLimit: PREMIUM_STORAGE_LIMIT,
+      plan,
+      storageLimit: PLAN_CONFIG[plan].storageLimitBytes,
       trialEndDate,
       subscriptionEndDate,
     },
@@ -538,11 +537,12 @@ const completeTrialWillEndWebhookEvent = async (
   }
 
   const trialEndDate = getTrialEndDate(subscription)
+  const plan = getPlanForSubscription(subscription)
   const setFields = {
     stripeSubscriptionId: subscriptionId,
     subscriptionStatus: 'trialing',
-    plan: 'premium',
-    storageLimit: PREMIUM_STORAGE_LIMIT,
+    plan,
+    storageLimit: PLAN_CONFIG[plan].storageLimitBytes,
   }
 
   if (trialEndDate) {
@@ -831,8 +831,14 @@ const completeInvoiceWebhookEvent = async (
   const isPaymentFailed = eventType === 'invoice.payment_failed'
   const skipActiveStateSync =
     isPaymentFailed && subscriptionStatus === 'active'
+  const hasPremiumAccess =
+    subscriptionStatus === 'active' ||
+    subscriptionStatus === 'trialing'
   const isPremiumPriceSubscription =
     hasPremiumPrice(subscription)
+  const subscriptionPlan = hasPremiumAccess
+    ? getPlanForSubscription(subscription)
+    : 'free'
   const isPendingPremiumUpgrade =
     hasPendingPremiumUpdate(subscription)
   const isPremiumUpgradeInvoice =
@@ -847,9 +853,6 @@ const completeInvoiceWebhookEvent = async (
   }
 
   if (!skipActiveStateSync) {
-    const hasPremiumAccess =
-      subscriptionStatus === 'active' ||
-      subscriptionStatus === 'trialing'
     setFields.subscriptionStatus = subscriptionStatus
 
     if (
@@ -862,10 +865,9 @@ const completeInvoiceWebhookEvent = async (
       !isPremiumPriceSubscription &&
       !isPendingPremiumUpgrade
     ) {
-      setFields.plan = hasPremiumAccess ? 'premium' : 'free'
-      setFields.storageLimit = hasPremiumAccess
-        ? PREMIUM_STORAGE_LIMIT
-        : FREE_STORAGE_LIMIT
+      setFields.plan = subscriptionPlan
+      setFields.storageLimit =
+        PLAN_CONFIG[subscriptionPlan].storageLimitBytes
     }
   }
 
@@ -1057,23 +1059,19 @@ const completeSubscriptionLifecycleWebhookEvent = async (
     !isDeleted &&
     (subscriptionStatus === 'active' ||
       subscriptionStatus === 'trialing')
-  const isPremiumPriceSubscription =
-    hasPremiumPrice(subscription)
   const isTerminalExpiry =
     isDeleted ||
     subscriptionStatus === 'canceled' ||
     subscriptionStatus === 'incomplete_expired'
   const subscriptionEndDate = getSubscriptionEndDate(subscription)
+  const plan = hasPremiumAccess
+    ? getPlanForSubscription(subscription)
+    : 'free'
 
   const setFields = {
     subscriptionStatus,
-    plan: hasPremiumAccess ? 'premium' : 'free',
-    storageLimit:
-      isPremiumPriceSubscription && hasPremiumAccess
-        ? PLAN_CONFIG.premium.storageLimitBytes
-        : hasPremiumAccess
-          ? PREMIUM_STORAGE_LIMIT
-          : FREE_STORAGE_LIMIT,
+    plan,
+    storageLimit: PLAN_CONFIG[plan].storageLimitBytes,
     cancelAtPeriodEnd: isDeleted
       ? false
       : subscription.cancel_at_period_end === true,
@@ -1141,6 +1139,41 @@ const getConfiguredPriceIds = () =>
     process.env.STRIPE_MONTHLY_PRICE_ID,
     process.env.STRIPE_PREMIUM_PRICE_ID,
   ].filter(Boolean)
+
+const getPlanForPriceId = (priceId) => {
+  if (priceId && priceId === process.env.STRIPE_PREMIUM_PRICE_ID) {
+    return 'premium'
+  }
+
+  if (
+    priceId &&
+    (priceId === process.env.STRIPE_MONTHLY_PRICE_ID ||
+      priceId === process.env.STRIPE_PRICE_ID)
+  ) {
+    return 'monthly'
+  }
+
+  return null
+}
+
+const getPlanForSubscription = (subscription) => {
+  const plans = (subscription.items?.data ?? [])
+    .map((subscriptionItem) =>
+      getPlanForPriceId(subscriptionItem.price?.id),
+    )
+    .filter(Boolean)
+  const plan = plans.includes('premium')
+    ? 'premium'
+    : plans.find((configuredPlan) => configuredPlan === 'monthly')
+
+  if (!plan) {
+    throw new Error(
+      'Stripe subscription does not contain a configured plan price.',
+    )
+  }
+
+  return plan
+}
 
 const hasPremiumPrice = (subscription) =>
   Boolean(process.env.STRIPE_PREMIUM_PRICE_ID) &&

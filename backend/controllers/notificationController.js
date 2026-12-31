@@ -1,4 +1,5 @@
 import Notification from '../models/Notification.js'
+import TeamInvitation from '../models/TeamInvitation.js'
 
 export const getNotifications = async (req, res) => {
   let notifications
@@ -7,8 +8,75 @@ export const getNotifications = async (req, res) => {
     notifications = await Notification.find({
       user: req.auth.userId,
     })
-      .select('type message isRead createdAt')
+      .select(
+        'type message isRead createdAt invitationId inviterName projectName',
+      )
       .sort({ createdAt: -1 })
+
+    const invitationIds = notifications
+      .filter(
+        (notification) =>
+          notification.type === 'team_invitation' &&
+          notification.invitationId,
+      )
+      .map((notification) => notification.invitationId)
+    const invitations =
+      invitationIds.length > 0
+        ? await TeamInvitation.find({
+            _id: { $in: invitationIds },
+          }).select('_id status expiresAt')
+        : []
+    const invitationById = new Map(
+      invitations.map((invitation) => [
+        invitation._id.toString(),
+        invitation,
+      ]),
+    )
+    const now = new Date()
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        notifications: notifications.map((notification) => {
+          const item = {
+            id: notification._id,
+            type: notification.type,
+            message: notification.message,
+            isRead: notification.isRead,
+            createdAt: notification.createdAt,
+          }
+
+          if (notification.type === 'team_invitation') {
+            const invitation = notification.invitationId
+              ? invitationById.get(
+                  notification.invitationId.toString(),
+                )
+              : null
+            const invitationStatus = invitation
+              ? invitation.status === 'pending' &&
+                invitation.expiresAt <= now
+                ? 'expired'
+                : invitation.status
+              : 'unavailable'
+
+            return {
+              ...item,
+              invitationId:
+                notification.invitationId?.toString() ?? null,
+              inviterName: notification.inviterName,
+              projectName: notification.projectName,
+              invitationStatus,
+              actions:
+                invitationStatus === 'pending'
+                  ? ['accept', 'decline']
+                  : [],
+            }
+          }
+
+          return item
+        }),
+      },
+    })
   } catch (error) {
     console.error('Unable to fetch notifications:', error)
 
@@ -17,19 +85,6 @@ export const getNotifications = async (req, res) => {
       message: 'Unable to fetch notifications.',
     })
   }
-
-  return res.status(200).json({
-    success: true,
-    data: {
-      notifications: notifications.map((notification) => ({
-        id: notification._id,
-        type: notification.type,
-        message: notification.message,
-        isRead: notification.isRead,
-        createdAt: notification.createdAt,
-      })),
-    },
-  })
 }
 
 export const markNotificationAsRead = async (req, res) => {

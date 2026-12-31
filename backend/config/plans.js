@@ -5,6 +5,7 @@ export const PLAN_CONFIG = Object.freeze({
     currency: 'USD',
     storageLimitBytes: 104857600,
     projectLimit: 1,
+    teamMemberLimit: 1,
     trialDays: 0,
   }),
   monthly: Object.freeze({
@@ -13,6 +14,7 @@ export const PLAN_CONFIG = Object.freeze({
     currency: 'USD',
     storageLimitBytes: 1073741824,
     projectLimit: 5,
+    teamMemberLimit: 8,
     trialDays: 3,
   }),
   premium: Object.freeze({
@@ -21,6 +23,7 @@ export const PLAN_CONFIG = Object.freeze({
     currency: 'USD',
     storageLimitBytes: 5368709120,
     projectLimit: 10,
+    teamMemberLimit: null,
     trialDays: 0,
   }),
 })
@@ -54,4 +57,18 @@ export const getEffectivePlanConfig = (user) => {
   return hasPremiumAccess
     ? getPlanConfig(user.plan, user.storageLimit)
     : PLAN_CONFIG.free
+}
+
+export const getTeamMemberLimit = (plan) =>
+  getPlanConfig(plan).teamMemberLimit
+
+export const getEffectiveTeamMemberLimit = (user) => {
+  const planConfig = getEffectivePlanConfig(user)
+  const plan =
+    planConfig.id === 'premium' &&
+    user?.storageLimit === PLAN_CONFIG.monthly.storageLimitBytes
+      ? 'monthly'
+      : planConfig.id
+
+  return getTeamMemberLimit(plan)
 }

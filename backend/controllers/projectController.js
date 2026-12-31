@@ -2,9 +2,11 @@ import { unlink } from 'node:fs/promises'
 import path from 'node:path'
 import Project from '../models/Project.js'
 import File from '../models/File.js'
+import TeamMember from '../models/TeamMember.js'
 import User from '../models/User.js'
 import { getEffectivePlanConfig } from '../config/plans.js'
 import { uploadsDirectory } from '../middleware/uploadMiddleware.js'
+import { getProjectAccess } from '../utils/projectAccess.js'
 
 export const deleteUploadedFile = async (file) => {
   if (!file?.path) {
@@ -200,14 +202,20 @@ export const createProject = async (req, res) => {
 }
 
 export const getProjects = async (req, res) => {
-  let projects
+  let ownedProjects
+  let memberships
 
   try {
-    projects = await Project.find({
-      user: req.auth.userId,
-    })
-      .select('name description createdAt')
-      .sort({ createdAt: -1 })
+    const results = await Promise.all([
+      Project.find({ user: req.auth.userId })
+        .select('name description createdAt user')
+        .populate('user', 'name'),
+      TeamMember.find({ userId: req.auth.userId }).select(
+        'projectId role',
+      ),
+    ])
+    ownedProjects = results[0]
+    memberships = results[1]
   } catch (error) {
     console.error('Unable to fetch projects:', error)
 
@@ -217,14 +225,71 @@ export const getProjects = async (req, res) => {
     })
   }
 
+  const ownedProjectIds = new Set(
+    ownedProjects.map((project) => project._id.toString()),
+  )
+  const sharedMemberships = memberships.filter(
+    (membership) =>
+      (membership.role === 'viewer' ||
+        membership.role === 'editor') &&
+      !ownedProjectIds.has(membership.projectId.toString()),
+  )
+  let sharedProjects = []
+
+  if (sharedMemberships.length > 0) {
+    try {
+      sharedProjects = await Project.find({
+        _id: {
+          $in: sharedMemberships.map(
+            (membership) => membership.projectId,
+          ),
+        },
+      })
+        .select('name description createdAt user')
+        .populate('user', 'name')
+    } catch (error) {
+      console.error('Unable to fetch shared projects:', error)
+
+      return res.status(500).json({
+        success: false,
+        message: 'Unable to fetch projects.',
+      })
+    }
+  }
+
+  const roleByProjectId = new Map(
+    sharedMemberships.map((membership) => [
+      membership.projectId.toString(),
+      membership.role,
+    ]),
+  )
+  const projects = [
+    ...ownedProjects.map((project) => ({
+      project,
+      role: 'owner',
+    })),
+    ...sharedProjects.map((project) => ({
+      project,
+      role: roleByProjectId.get(project._id.toString()),
+    })),
+  ].sort(
+    (left, right) =>
+      right.project.createdAt - left.project.createdAt,
+  )
+
   return res.status(200).json({
     success: true,
     data: {
-      projects: projects.map((project) => ({
+      projects: projects.map(({ project, role }) => ({
         id: project._id,
         name: project.name,
         description: project.description,
         createdAt: project.createdAt,
+        ownerId: (project.user?._id ?? project.user).toString(),
+        ...(project.user?.name
+          ? { ownerName: project.user.name }
+          : {}),
+        role,
       })),
     },
   })
@@ -243,23 +308,20 @@ export const getProjectFiles = async (req, res) => {
     })
   }
 
-  let project
+  let access
 
   try {
-    project = await Project.findOne({
-      _id: projectId,
-      user: req.auth.userId,
-    })
+    access = await getProjectAccess(projectId, req.auth.userId)
   } catch (error) {
-    console.error('Unable to verify project:', error)
+    console.error('Unable to verify project access:', error)
 
     return res.status(500).json({
       success: false,
-      message: 'Unable to verify project.',
+      message: 'Unable to verify project access.',
     })
   }
 
-  if (!project) {
+  if (!access?.canView) {
     return res.status(404).json({
       success: false,
       message: 'Project not found.',
@@ -270,8 +332,8 @@ export const getProjectFiles = async (req, res) => {
 
   try {
     files = await File.find({
-      project: projectId,
-      user: req.auth.userId,
+      project: access.project._id,
+      user: access.project.user,
     })
       .select('originalName fileType fileSize createdAt')
       .sort({ createdAt: -1 })
@@ -313,26 +375,30 @@ export const deleteProjectFile = async (req, res) => {
     })
   }
 
-  let project
+  let access
 
   try {
-    project = await Project.findOne({
-      _id: projectId,
-      user: req.auth.userId,
-    })
+    access = await getProjectAccess(projectId, req.auth.userId)
   } catch (error) {
-    console.error('Unable to verify project:', error)
+    console.error('Unable to verify project access:', error)
 
     return res.status(500).json({
       success: false,
-      message: 'Unable to verify project.',
+      message: 'Unable to verify project access.',
     })
   }
 
-  if (!project) {
+  if (!access?.canView) {
     return res.status(404).json({
       success: false,
       message: 'Project not found.',
+    })
+  }
+
+  if (!access.canDeleteFiles) {
+    return res.status(403).json({
+      success: false,
+      message: 'You do not have permission to delete project files.',
     })
   }
 
@@ -341,8 +407,8 @@ export const deleteProjectFile = async (req, res) => {
   try {
     file = await File.findOne({
       _id: fileId,
-      project: projectId,
-      user: req.auth.userId,
+      project: access.project._id,
+      user: access.project.user,
     })
   } catch (error) {
     console.error('Unable to verify file:', error)
@@ -378,8 +444,8 @@ export const deleteProjectFile = async (req, res) => {
   try {
     metadataDeletion = await File.deleteOne({
       _id: fileId,
-      project: projectId,
-      user: req.auth.userId,
+      project: access.project._id,
+      user: access.project.user,
     })
   } catch (error) {
     console.error('Unable to delete file metadata:', error)
@@ -402,7 +468,7 @@ export const deleteProjectFile = async (req, res) => {
   try {
     storageUpdate = await User.updateOne(
       {
-        _id: req.auth.userId,
+        _id: access.project.user,
         storageUsed: { $gte: fileSize },
       },
       {
@@ -475,35 +541,41 @@ export const deleteProject = async (req, res) => {
     })
   }
 
-  let project
+  let access
 
   try {
-    project = await Project.findOne({
-      _id: projectId,
-      user: req.auth.userId,
-    })
+    access = await getProjectAccess(projectId, req.auth.userId)
   } catch (error) {
-    console.error('Unable to verify project:', error)
+    console.error('Unable to verify project access:', error)
 
     return res.status(500).json({
       success: false,
-      message: 'Unable to verify project.',
+      message: 'Unable to verify project access.',
     })
   }
 
-  if (!project) {
+  if (!access?.canView) {
     return res.status(404).json({
       success: false,
       message: 'Project not found.',
     })
   }
 
+  if (!access.canDeleteProject) {
+    return res.status(403).json({
+      success: false,
+      message: 'Only the project owner can delete the project.',
+    })
+  }
+
+  const project = access.project
+
   let files
 
   try {
     files = await File.find({
-      project: projectId,
-      user: req.auth.userId,
+      project: project._id,
+      user: project.user,
     })
   } catch (error) {
     console.error('Unable to fetch project files:', error)
@@ -540,8 +612,8 @@ export const deleteProject = async (req, res) => {
 
   try {
     metadataDeletion = await File.deleteMany({
-      project: projectId,
-      user: req.auth.userId,
+      project: project._id,
+      user: project.user,
     })
   } catch (error) {
     console.error('Unable to delete project file metadata:', error)
@@ -568,7 +640,7 @@ export const deleteProject = async (req, res) => {
   try {
     storageUpdate = await User.updateOne(
       {
-        _id: req.auth.userId,
+        _id: project.user,
         storageUsed: { $gte: totalSize },
       },
       {
@@ -600,8 +672,8 @@ export const deleteProject = async (req, res) => {
 
   try {
     projectDeletion = await Project.deleteOne({
-      _id: projectId,
-      user: req.auth.userId,
+      _id: project._id,
+      user: project.user,
     })
   } catch (error) {
     console.error('Unable to delete project:', error)
@@ -673,13 +745,10 @@ export const uploadProjectFile = async (req, res) => {
     })
   }
 
-  let project
+  let access
 
   try {
-    project = await Project.findOne({
-      _id: projectId,
-      user: req.auth.userId,
-    })
+    access = await getProjectAccess(projectId, req.auth.userId)
   } catch (error) {
     const cleanupError = await cleanupUploadedFile(file, res)
 
@@ -687,15 +756,15 @@ export const uploadProjectFile = async (req, res) => {
       return cleanupError
     }
 
-    console.error('Unable to verify project:', error)
+    console.error('Unable to verify project access:', error)
 
     return res.status(500).json({
       success: false,
-      message: 'Unable to verify project.',
+      message: 'Unable to verify project access.',
     })
   }
 
-  if (!project) {
+  if (!access?.canView) {
     const cleanupError = await cleanupUploadedFile(file, res)
 
     if (cleanupError) {
@@ -708,10 +777,24 @@ export const uploadProjectFile = async (req, res) => {
     })
   }
 
+  if (!access.canUploadFiles) {
+    const cleanupError = await cleanupUploadedFile(file, res)
+
+    if (cleanupError) {
+      return cleanupError
+    }
+
+    return res.status(403).json({
+      success: false,
+      message: 'You do not have permission to upload project files.',
+    })
+  }
+
+  const project = access.project
   let user
 
   try {
-    user = await User.findById(req.auth.userId)
+    user = await User.findById(project.user)
   } catch (error) {
     const cleanupError = await cleanupUploadedFile(file, res)
 
@@ -759,8 +842,8 @@ export const uploadProjectFile = async (req, res) => {
 
   try {
     uploadedFile = await File.create({
-      user: req.auth.userId,
-      project: projectId,
+      user: project.user,
+      project: project._id,
       originalName: file.originalname,
       fileType: file.mimetype,
       fileSize: file.size,
@@ -787,7 +870,7 @@ export const uploadProjectFile = async (req, res) => {
   try {
     storageUpdate = await User.updateOne(
       {
-        _id: req.auth.userId,
+        _id: project.user,
         storageUsed: { $lte: storageLimit - file.size },
       },
       {

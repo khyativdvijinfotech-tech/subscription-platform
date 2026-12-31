@@ -417,6 +417,115 @@ test('Payment recovery restores Premium plan and storage from the active Stripe 
   }
 })
 
+test('A paid Monthly invoice maps its configured Stripe price to Monthly', async () => {
+  const { userDoc, restore } = setupHarness({
+    plan: 'free',
+    storageLimit: PLAN_CONFIG.free.storageLimitBytes,
+    subscriptionStatus: 'inactive',
+  })
+
+  try {
+    stripe.subscriptions.retrieve = async () => ({
+      id: SUB_ID,
+      customer: CUSTOMER_ID,
+      status: 'active',
+      items: {
+        data: [
+          {
+            id: 'si_monthly',
+            price: { id: process.env.STRIPE_MONTHLY_PRICE_ID },
+          },
+        ],
+      },
+    })
+
+    const res = createMockRes()
+    await handleSubscriptionWebhook(
+      createSignedWebhookReq({
+        id: 'evt_monthly_invoice_paid',
+        type: 'invoice.paid',
+        created: 1700000270,
+        data: {
+          object: {
+            id: 'in_monthly_paid',
+            customer: CUSTOMER_ID,
+            subscription: SUB_ID,
+            amount_paid: 500,
+            currency: 'usd',
+            lines: {
+              data: [
+                {
+                  price: {
+                    id: process.env.STRIPE_MONTHLY_PRICE_ID,
+                  },
+                },
+              ],
+            },
+          },
+        },
+      }),
+      res,
+    )
+
+    assert.equal(res.statusCode, 200)
+    assert.equal(userDoc.plan, 'monthly')
+    assert.equal(
+      userDoc.storageLimit,
+      PLAN_CONFIG.monthly.storageLimitBytes,
+    )
+  } finally {
+    restore()
+  }
+})
+
+test('An active Monthly subscription update keeps the Monthly plan', async () => {
+  const { userDoc, restore } = setupHarness({
+    plan: 'free',
+    storageLimit: PLAN_CONFIG.free.storageLimitBytes,
+    stripeSubscriptionId: undefined,
+    subscriptionStatus: 'inactive',
+  })
+
+  try {
+    const res = createMockRes()
+    await handleSubscriptionWebhook(
+      createSignedWebhookReq({
+        id: 'evt_monthly_subscription_updated',
+        type: 'customer.subscription.updated',
+        created: 1700000280,
+        data: {
+          object: {
+            id: SUB_ID,
+            customer: CUSTOMER_ID,
+            status: 'active',
+            metadata: { userId: USER_ID },
+            items: {
+              data: [
+                {
+                  id: 'si_monthly',
+                  price: {
+                    id: process.env.STRIPE_MONTHLY_PRICE_ID,
+                  },
+                },
+              ],
+            },
+          },
+        },
+      }),
+      res,
+    )
+
+    assert.equal(res.statusCode, 200)
+    assert.equal(userDoc.plan, 'monthly')
+    assert.equal(
+      userDoc.storageLimit,
+      PLAN_CONFIG.monthly.storageLimitBytes,
+    )
+  } finally {
+    restore()
+  }
+})
+
 test('Duplicate invoice.paid events create only one recovery notification', async () => {
   const { notifications, restore } = setupHarness({
     subscriptionStatus: 'past_due',
@@ -964,6 +1073,7 @@ test('6. Monthly trial and legacy STRIPE_PRICE_ID users remain compatible', asyn
     await handleSubscriptionWebhook(trialCreatedReq, resTrial)
     assert.equal(resTrial.statusCode, 200)
     assert.equal(trialHarness.userDoc.subscriptionStatus, 'trialing')
+    assert.equal(trialHarness.userDoc.plan, 'monthly')
     assert.equal(trialHarness.userDoc.storageLimit, PLAN_CONFIG.monthly.storageLimitBytes)
   } finally {
     trialHarness.restore()

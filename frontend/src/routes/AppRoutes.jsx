@@ -4,6 +4,7 @@ import Dashboard from '../pages/Dashboard'
 import Login from '../pages/Login'
 import Register from '../pages/Register'
 import Subscription from '../pages/Subscription'
+import TeamInvitation from '../pages/TeamInvitation'
 import { initializeAuth } from '../redux/authSlice'
 
 function RootRedirect() {
@@ -56,6 +57,10 @@ function AppRoutes() {
         <Route path="/login" element={<Login />} />
         <Route path="/register" element={<Register />} />
         <Route path="/dashboard" element={<Dashboard />} />
+        <Route
+          path="/team-invitations/accept"
+          element={<TeamInvitation />}
+        />
         <Route path="/subscription" element={<Subscription />} />
         <Route
           path="/subscription/success"

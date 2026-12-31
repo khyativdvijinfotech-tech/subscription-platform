@@ -9,6 +9,14 @@ import {
   getProjects,
   uploadProjectFile,
 } from '../controllers/projectController.js'
+import {
+  getProjectTeamInvitations,
+  sendTeamInvitation,
+} from '../controllers/teamInvitationController.js'
+import {
+  getProjectMembers,
+  removeProjectMember,
+} from '../controllers/teamMemberController.js'
 import { authenticateToken } from '../middleware/authenticateToken.js'
 import { upload } from '../middleware/uploadMiddleware.js'
 
@@ -42,6 +50,22 @@ const uploadFile = (req, res, next) => {
 
 router.post('/', authenticateToken, createProject)
 router.get('/', authenticateToken, getProjects)
+router.post(
+  '/:projectId/invitations',
+  authenticateToken,
+  sendTeamInvitation,
+)
+router.get(
+  '/:projectId/invitations',
+  authenticateToken,
+  getProjectTeamInvitations,
+)
+router.get('/:projectId/members', authenticateToken, getProjectMembers)
+router.delete(
+  '/:projectId/members/:userId',
+  authenticateToken,
+  removeProjectMember,
+)
 router.get('/:projectId/files', authenticateToken, getProjectFiles)
 router.delete('/:projectId', authenticateToken, deleteProject)
 router.delete(
